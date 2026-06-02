@@ -10,6 +10,7 @@ import { TorrentManager } from './torrent/TorrentManager';
 import { config } from './config';
 
 const app = express();
+app.set('trust proxy', 1); // Trust Render's reverse proxy for rate limiting
 const server = http.createServer(app);
 
 // Apply Security Middlewares
