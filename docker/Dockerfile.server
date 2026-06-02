@@ -1,0 +1,31 @@
+FROM node:20-alpine
+
+# Install FFmpeg for real-time video transcoding
+RUN apk add --no-cache ffmpeg
+
+WORKDIR /usr/src/app
+
+# Copy package configurations
+COPY package*.json tsconfig.json ./
+
+# Install dependencies (ignoring scripts to avoid pnpm block)
+RUN npm install --ignore-scripts
+
+# Copy code
+COPY . .
+
+# Build TypeScript
+RUN npm run build
+
+# Expose ports: REST API and Socket.IO
+EXPOSE 5000 5001
+
+# Environment configurations overrides for Docker networks
+ENV PORT=5000
+ENV SOCKET_PORT=5001
+ENV CLIENT_URL=http://localhost:5173
+ENV CACHE_DIR=/usr/src/app/cache
+ENV FFMPEG_PATH=ffmpeg
+ENV FFPROBE_PATH=ffprobe
+
+CMD ["npm", "start"]

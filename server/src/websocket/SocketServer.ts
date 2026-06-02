@@ -1,0 +1,126 @@
+import { Server as HttpServer } from 'http';
+import { Server } from 'socket.io';
+import { TorrentManager } from '../torrent/TorrentManager';
+import { CacheManager } from '../torrent/CacheManager';
+import { config } from '../config';
+
+export class SocketServer {
+  private static instance: SocketServer | null = null;
+  private io: Server | null = null;
+  private intervalId: NodeJS.Timeout | null = null;
+
+  private constructor() {}
+
+  /**
+   * Singleton accessor.
+   */
+  public static getInstance(): SocketServer {
+    if (!this.instance) {
+      this.instance = new SocketServer();
+    }
+    return this.instance;
+  }
+
+  /**
+   * Initializes the Socket.IO server.
+   */
+  public initialize(server: HttpServer): void {
+    if (this.io) return;
+
+    this.io = new Server(server, {
+      cors: {
+        origin: config.CLIENT_URL,
+        methods: ['GET', 'POST'],
+        credentials: true,
+      },
+    });
+
+    console.log(`WebSocket server initialized, listening for client connections...`);
+
+    this.io.on('connection', (socket) => {
+      console.log(`[Socket] Client connected: ${socket.id}`);
+
+      // Push initial stats immediately to the connecting client
+      this.sendStatsToSocket(socket);
+
+      socket.on('disconnect', () => {
+        console.log(`[Socket] Client disconnected: ${socket.id}`);
+      });
+    });
+
+    // Start broadcasting stats every second
+    this.startBroadcastInterval();
+  }
+
+  /**
+   * Sends stats directly to a single socket.
+   */
+  private async sendStatsToSocket(socket: any): Promise<void> {
+    try {
+      const manager = TorrentManager.getInstance();
+      const sessions = manager.getAllSessions();
+      const cacheSize = await CacheManager.getCacheSize();
+      const limitBytes = config.MAX_CACHE_SIZE_GB * 1024 * 1024 * 1024;
+
+      socket.emit('stats', {
+        sessions,
+        cache: {
+          usedBytes: cacheSize,
+          limitBytes: limitBytes,
+          percentage: Number(((cacheSize / limitBytes) * 100).toFixed(2)),
+        },
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error('[Socket] Error sending individual stats:', err);
+    }
+  }
+
+  /**
+   * Broadcasts stats to all connected clients.
+   */
+  private startBroadcastInterval(): void {
+    if (this.intervalId) {
+      clearInterval(this.intervalId);
+    }
+
+    this.intervalId = setInterval(async () => {
+      if (!this.io || this.io.engine.clientsCount === 0) {
+        return; // Don't compute/broadcast if no users are connected
+      }
+
+      try {
+        const manager = TorrentManager.getInstance();
+        const sessions = manager.getAllSessions();
+        const cacheSize = await CacheManager.getCacheSize();
+        const limitBytes = config.MAX_CACHE_SIZE_GB * 1024 * 1024 * 1024;
+
+        this.io.emit('stats', {
+          sessions,
+          cache: {
+            usedBytes: cacheSize,
+            limitBytes: limitBytes,
+            percentage: Number(((cacheSize / limitBytes) * 100).toFixed(2)),
+          },
+          timestamp: new Date().toISOString(),
+        });
+      } catch (err) {
+        console.error('[Socket] Error broadcasting live stats:', err);
+      }
+    }, 1000);
+  }
+
+  /**
+   * Cleans up the Socket.IO server on shutdown.
+   */
+  public close(): void {
+    if (this.intervalId) {
+      clearInterval(this.intervalId);
+      this.intervalId = null;
+    }
+    if (this.io) {
+      this.io.close();
+      this.io = null;
+    }
+  }
+}

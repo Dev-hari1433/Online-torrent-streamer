@@ -1,0 +1,37 @@
+version: '3.8'
+
+services:
+  server:
+    build:
+      context: ../server
+      dockerfile: ../docker/Dockerfile.server
+    container_name: torrent-stream-server
+    ports:
+      - "5000:5000"
+      - "5001:5001"
+    volumes:
+      - torrent-cache:/usr/src/app/cache
+    environment:
+      - PORT=5000
+      - SOCKET_PORT=5001
+      - CLIENT_URL=http://localhost:5173
+      - MAX_CACHE_SIZE_GB=100
+      - TORRENT_TTL_HOURS=12
+      - MAX_TORRENT_SIZE_MB=50
+      - CACHE_DIR=/usr/src/app/cache
+    restart: unless-stopped
+
+  client:
+    build:
+      context: ../client
+      dockerfile: ../docker/Dockerfile.client
+    container_name: torrent-stream-client
+    ports:
+      - "5173:80"
+    depends_on:
+      - server
+    restart: unless-stopped
+
+volumes:
+  torrent-cache:
+    name: torrent-stream-cache

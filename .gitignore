@@ -1,0 +1,11 @@
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+cache/
+**/cache/
+.env
+**/.env
+.git/
+.vscode/
+*.local
