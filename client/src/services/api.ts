@@ -1,8 +1,9 @@
 import axios from 'axios';
 import { TorrentSession, TorrentFile, SubtitleTrack } from '../types';
 
-const API_PORT = 5000;
-const API_BASE_URL = `http://localhost:${API_PORT}/api`;
+const API_BASE_URL = import.meta.env.VITE_API_URL 
+  ? `${import.meta.env.VITE_API_URL}/api`
+  : 'http://localhost:5000/api';
 
 const httpClient = axios.create({
   baseURL: API_BASE_URL,

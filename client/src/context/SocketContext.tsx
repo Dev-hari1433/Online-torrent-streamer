@@ -22,8 +22,8 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [connected, setConnected] = useState(false);
 
   useEffect(() => {
-    // Port 5000 is where the Express and Socket.IO server is running
-    const socketUrl = 'http://localhost:5000';
+    // Port 5000 is where the Express and Socket.IO server is running by default
+    const socketUrl = import.meta.env.VITE_API_URL || 'http://localhost:5000';
     const socketInstance = io(socketUrl, {
       transports: ['websocket'],
       reconnectionAttempts: 5,
