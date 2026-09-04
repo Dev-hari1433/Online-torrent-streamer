@@ -1,12 +1,14 @@
 import fs from 'fs';
 import path from 'path';
+import { randomUUID } from 'crypto';
 import type { Instance } from 'webtorrent';
-import { v4 as uuidv4 } from 'uuid';
 import { config } from '../config';
 import { CacheManager } from './CacheManager';
 import { TorrentSession } from './TorrentSession';
 import { TorrentSessionState } from './types';
 import { parseMagnet } from './MagnetHelper';
+import { RedisStore } from '../infra/RedisStore';
+import { SupabaseRepository } from '../infra/SupabaseRepository';
 
 export class TorrentManager {
   private static instance: TorrentManager | null = null;
@@ -14,6 +16,7 @@ export class TorrentManager {
   private clientInitPromise: Promise<Instance> | null = null;
   private sessions: Map<string, TorrentSession> = new Map();
   private activeStreamingSessions = new Set<string>();
+  private activePeerWires = new Set<any>();
   private dhtStartedAt = 0;
   private dhtReadyAt = 0;
 
@@ -36,7 +39,7 @@ export class TorrentManager {
    * request. All torrents reuse this one routing table and connection pool.
    */
   public async warmup(): Promise<void> {
-    await this.ensureClient();
+    await Promise.all([this.ensureClient(), RedisStore.warmup()]);
   }
 
   private async ensureClient(): Promise<Instance> {
@@ -66,12 +69,13 @@ export class TorrentManager {
         utPex: config.TORRENT_PEX,
         natUpnp: config.TORRENT_UPNP,
         natPmp: config.TORRENT_NATPMP,
+        secure: config.TORRENT_PROTOCOL_ENCRYPTION,
         lsd: false,
       };
       this.dhtStartedAt = Date.now();
       const clientInstance = new WebTorrent(clientOpts) as Instance;
       this.client = clientInstance;
-      console.log(`[CLIENT_INIT] runtime=node nativeTcpUdp=true persistent=true dht=${!dhtDisabled} tracker=true pex=${config.TORRENT_PEX} upnp=${config.TORRENT_UPNP} natPmp=${config.TORRENT_NATPMP} requestedTcpPort=${config.TORRENT_PORT || 'dynamic'} requestedDhtPort=${config.DHT_PORT || 'dynamic'} maxConns=${config.TORRENT_MAX_CONNECTIONS} lsd=false`);
+      console.log(`[CLIENT_INIT] runtime=node nativeTcpUdp=true persistent=true dht=${!dhtDisabled} tracker=true pex=${config.TORRENT_PEX} protocolEncryption=${config.TORRENT_PROTOCOL_ENCRYPTION} upnp=${config.TORRENT_UPNP} natPmp=${config.TORRENT_NATPMP} requestedTcpPort=${config.TORRENT_PORT || 'dynamic'} requestedDhtPort=${config.DHT_PORT || 'dynamic'} perTorrentMaxConns=${config.TORRENT_MAX_CONNECTIONS} globalMaxConns=${config.TORRENT_GLOBAL_MAX_CONNECTIONS} blockSize=16384 pipeline=${config.TORRENT_PIPELINE_MIN_REQUESTS}-${config.TORRENT_PIPELINE_MAX_REQUESTS} lsd=false`);
       console.log(`[DISCOVERY_STAGE] T_dht_init=0ms bootstrap=${dhtDisabled ? 0 : clientOpts.dht.bootstrap.length}`);
 
       (clientInstance as any).on('listening', () => {
@@ -143,6 +147,32 @@ export class TorrentManager {
     console.log(`[UPLOAD_THROTTLE] activeStreams=${this.activeStreamingSessions.size} limit=${limitBytesPerSecond < 0 ? 'unlimited' : `${config.STREAMING_UPLOAD_LIMIT_KBPS}KB/s`}`);
   }
 
+  /** Enforce a process-wide connection budget across WebTorrent swarms. */
+  private registerPeerWire(sessionId: string, wire: any): boolean {
+    for (const activeWire of [...this.activePeerWires]) {
+      if (!activeWire || activeWire.destroyed) this.activePeerWires.delete(activeWire);
+    }
+    if (this.activePeerWires.has(wire)) return true;
+    if (this.activePeerWires.size >= config.TORRENT_GLOBAL_MAX_CONNECTIONS) {
+      console.warn(`[GLOBAL_PEER_LIMIT] rejected=true session=${sessionId} active=${this.activePeerWires.size} limit=${config.TORRENT_GLOBAL_MAX_CONNECTIONS}`);
+      try { wire.destroy?.(); } catch {}
+      return false;
+    }
+
+    this.activePeerWires.add(wire);
+    let removed = false;
+    const remove = () => {
+      if (removed) return;
+      removed = true;
+      this.activePeerWires.delete(wire);
+    };
+    wire.once?.('close', remove);
+    wire.once?.('end', remove);
+    wire.once?.('error', remove);
+    console.log(`[GLOBAL_PEER_POOL] session=${sessionId} active=${this.activePeerWires.size}/${config.TORRENT_GLOBAL_MAX_CONNECTIONS}`);
+    return true;
+  }
+
   /**
    * Adds a torrent session from magnet URL or torrent file buffer.
    */
@@ -150,13 +180,20 @@ export class TorrentManager {
     const client = await this.ensureClient();
 
     // Generate a session ID
-    const sessionId = uuidv4();
+    const sessionId = randomUUID();
     const sessionOpts = {
       deselect: true,
       ...options,
       onStreamingStateChange: (active: boolean) => this.setStreamingActive(sessionId, active),
+      onPeerWire: (wire: any) => this.registerPeerWire(sessionId, wire),
+      onMetadataResolved: async (infoHash: string, metadata: Buffer, state: TorrentSessionState) => {
+        await Promise.allSettled([
+          RedisStore.setTorrentMetadata(infoHash, metadata),
+          SupabaseRepository.upsertTorrentCatalog(state),
+        ]);
+      },
     };
-    const session = new TorrentSession(sessionId, input, client, sessionOpts);
+    let session = new TorrentSession(sessionId, input, client, sessionOpts);
 
     try {
       const isMagnetInput = typeof input === 'string' && input.trim().toLowerCase().startsWith('magnet:');
@@ -174,6 +211,22 @@ export class TorrentManager {
           if (existing) {
             console.log(`[DEDUP] Returning existing session for infoHash ${infoHash}`);
             return existing.getStats();
+          }
+          const cachedMetadata = await RedisStore.getTorrentMetadata(infoHash);
+          if (cachedMetadata) {
+            console.log(`[METADATA_FAST_PATH] infoHash=${infoHash} source=redis`);
+            session = new TorrentSession(sessionId, cachedMetadata, client, sessionOpts);
+            try {
+              await session.initialize();
+              this.sessions.set(sessionId, session);
+              CacheManager.trackSession(sessionId);
+              return session.getStats();
+            } catch (error) {
+              console.warn(`[METADATA_FAST_PATH_INVALID] infoHash=${infoHash} action=evict-and-discover error=${error instanceof Error ? error.message : error}`);
+              try { await session.destroy(); } catch {}
+              await RedisStore.deleteTorrentMetadata(infoHash);
+              session = new TorrentSession(sessionId, input, client, sessionOpts);
+            }
           }
         } else {
           console.log(`[MAGNET_VALIDATION] will be handled by TorrentSession: ${parsed.errorMessage}`);
@@ -280,6 +333,7 @@ export class TorrentManager {
     await session.destroy();
     this.sessions.delete(id);
     CacheManager.removeSessionTracking(id);
+    await RedisStore.deleteSession(id);
     console.log(`Successfully removed torrent session ${id}`);
     return true;
   }
@@ -365,13 +419,15 @@ export class TorrentManager {
       await this.removeTorrent(id);
     }
     this.activeStreamingSessions.clear();
+    this.activePeerWires.clear();
     if (!this.client) {
+      await RedisStore.close();
       return;
     }
     return new Promise((resolve) => {
       this.client!.destroy(() => {
         this.client = null;
-        resolve();
+        RedisStore.close().finally(resolve);
       });
     });
   }

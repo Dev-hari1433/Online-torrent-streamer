@@ -21,7 +21,7 @@ function guessModeFromName(name: string): 'direct' | 'remux' | 'transcode' {
   const lower = (name || '').toLowerCase();
   if (/\.(mp4|webm|mp3|aac|wav|flac)$/.test(lower)) return 'direct';
   if (/\.(mkv|mov|avi|ts|flv|m4v)$/.test(lower)) return 'remux';
-  return 'transcode';
+  return 'remux';
 }
 
 // Premium OTT player — authoritative playback config via /playback/:fileId
@@ -41,7 +41,7 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
   // the correct mode (from Details or filename guess) so the authoritative probe
   // arriving later does not reset the video element and waste downloaded pieces.
   const fallbackMode: 'direct' | 'remux' | 'transcode' =
-    initialMode || (legacyTranscoding ? 'transcode' : guessModeFromName(fileName));
+    initialMode || (legacyTranscoding ? 'remux' : guessModeFromName(fileName));
   const [modeOverride, setModeOverride] = useState<'direct' | 'remux' | 'transcode' | null>(null);
   // Derive decision from authoritative playback config first, fallback to guessed mode
   const decision: 'direct'|'remux'|'transcode' = modeOverride || (playback?.playbackMode as any) || fallbackMode;
@@ -73,6 +73,10 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
   const [rebuffers, setRebuffers] = useState(0);
   const [lastBufferState, setLastBufferState] = useState<string>('HIGH');
   const [selectedQuality, setSelectedQuality] = useState<string>('Auto');
+  const [audioDelayMs, setAudioDelayMs] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('player:audio-delay-ms') || 0);
+    return Number.isFinite(saved) ? Math.max(-2000, Math.min(2000, Math.round(saved))) : 0;
+  });
   const [scrubTime, setScrubTime] = useState<number | null>(null);
 
   const hideControlsTimeout = useRef<any>(null);
@@ -174,13 +178,8 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
 
   // Build stream URL with decision + quality + startTime — avoid playback dep churn (only qualities/decison matter)
   const getUrl = useCallback((startTime: number = 0) => {
-    let targetHeight: number | undefined = undefined;
-    if(selectedQuality !== 'Auto' && qualities.length){
-      const q = qualities.find(x=>x.label===selectedQuality);
-      if(q && q.height) targetHeight = q.height;
-    }
-    return apiService.getStreamUrlWithDecision(torrentId, fileId, decision as any, startTime, targetHeight, activeTraceId, actionAtRef.current);
-  }, [torrentId, fileId, decision, selectedQuality, qualities, activeTraceId]);
+    return apiService.getStreamUrlWithDecision(torrentId, fileId, decision as any, startTime, undefined, activeTraceId, actionAtRef.current, audioDelayMs);
+  }, [torrentId, fileId, decision, selectedQuality, qualities, activeTraceId, audioDelayMs]);
 
   const [src, setSrc] = useState<string>(() => getUrl(0));
   const lastSrcRef = useRef<string>(src);
@@ -217,9 +216,7 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
     // Reload src at same position with new height
     if(v){
       // Need to defer so selectedQuality state updates before getUrl: compute url manually
-      const q = playback?.qualities?.find(x=>x.label===label);
-      const h = q?.height;
-      const newSrc = apiService.getStreamUrlWithDecision(torrentId, fileId, decision as any, (decision==='transcode'||decision==='remux') ? curPos : 0, (label==='Auto'? undefined : h), activeTraceId, actionAtRef.current);
+      const newSrc = apiService.getStreamUrlWithDecision(torrentId, fileId, decision as any, (decision==='transcode'||decision==='remux') ? curPos : 0, undefined, activeTraceId, actionAtRef.current, audioDelayMs);
       lastSrcRef.current = newSrc;
       if(decision==='direct'){
         setSrc(newSrc);
@@ -234,6 +231,33 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
     }
   };
 
+  const applyAudioDelay = useCallback((nextDelayMs: number) => {
+    const next = Math.max(-2000, Math.min(2000, Math.round(nextDelayMs / 50) * 50));
+    localStorage.setItem('player:audio-delay-ms', String(next));
+    setAudioDelayMs(next);
+    if (decision === 'direct') return;
+
+    const video = videoRef.current;
+    const resumeAt = Math.max(0, (video?.currentTime || 0) + virtualStartRef.current);
+    const wasPlaying = video ? !video.paused : true;
+    virtualStartRef.current = resumeAt;
+    const nextSrc = apiService.getStreamUrlWithDecision(
+      torrentId,
+      fileId,
+      decision,
+      resumeAt,
+      undefined,
+      activeTraceId,
+      actionAtRef.current,
+      next,
+    );
+    lastSrcRef.current = nextSrc;
+    setStartupPhase('preparing');
+    setSrc(nextSrc);
+    if (wasPlaying) window.setTimeout(() => videoRef.current?.play().catch(() => {}), 250);
+    console.log(`[AUDIO_SYNC_ADJUST] manualDelayMs=${next} resumeAt=${resumeAt.toFixed(2)}`);
+  }, [activeTraceId, decision, fileId, torrentId]);
+
   // Attach video events
   useEffect(() => {
     const v = videoRef.current;
@@ -246,22 +270,23 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
     const onError = () => {
       const e = v.error;
       const incompatibleMedia = e?.code === MediaError.MEDIA_ERR_DECODE || e?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
-      if (incompatibleMedia && decision !== 'transcode' && !compatibilityFallbackAttemptedRef.current) {
+      if (incompatibleMedia && decision === 'direct' && !compatibilityFallbackAttemptedRef.current) {
         compatibilityFallbackAttemptedRef.current = true;
         const resumeAt = Math.max(0, v.currentTime + virtualStartRef.current);
-        console.warn(`[PLAYBACK_FALLBACK] ${decision}->transcode mediaError=${e?.code} resumeAt=${resumeAt.toFixed(2)}s`);
+        console.warn(`[PLAYBACK_FALLBACK] ${decision}->lossless-remux mediaError=${e?.code} resumeAt=${resumeAt.toFixed(2)}s`);
         setErrorMsg(null);
         setStartupPhase('preparing');
-        setModeOverride('transcode');
+        setModeOverride('remux');
         virtualStartRef.current = resumeAt;
         const fallbackUrl = apiService.getStreamUrlWithDecision(
           torrentId,
           fileId,
-          'transcode',
+          'remux',
           resumeAt,
           undefined,
           activeTraceId,
           actionAtRef.current,
+          audioDelayMs,
         );
         lastSrcRef.current = fallbackUrl;
         setSrc(fallbackUrl);
@@ -432,7 +457,7 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
       if (scrubCommitTimerRef.current) clearTimeout(scrubCommitTimerRef.current);
       if (seekVerificationTimerRef.current) clearTimeout(seekVerificationTimerRef.current);
     };
-  }, [subtitles, torrentId, fileId, playback, authoritativeDuration, activeTraceId, reportTraceEvent, decision]);
+  }, [subtitles, torrentId, fileId, playback, authoritativeDuration, activeTraceId, reportTraceEvent, decision, audioDelayMs]);
 
   useEffect(() => {
     const sendState = () => reportTraceEvent('PLAYER_STATE', telemetrySnapshot(), false);
@@ -623,12 +648,11 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
   const hasMultipleQualities = qualities.length > 2; // Auto + source => 2 means only source, no selector needed? But allow selector when source exists
   const displayQualities = qualities;
 
-  // Slow-swarm detection: source bitrate exceeds what peers deliver → steady
-  // rebuffering is physics, not a bug. Point at the quality ladder instead.
+  // Source video is never downscaled or re-encoded. Slow-swarm state is shown
+  // diagnostically rather than silently switching to a lossy rendition.
   const sourceBitrate = playback?.bitrate || playback?.totalBitrate || probe?.bitrate || 0;
   const swarmSpeed = playback?.downloadSpeed || 0;
-  const lowerRendition = qualities.find(q => !q.isAuto && !q.isSource && (q.label === '480p' || q.label === '720p'));
-  const slowSwarm = sourceBitrate > 0 && swarmSpeed > 0 && swarmSpeed < (sourceBitrate / 8) * 0.85 && !!lowerRendition;
+  const slowSwarm = sourceBitrate > 0 && swarmSpeed > 0 && swarmSpeed < (sourceBitrate / 8) * 0.85;
 
   // Startup metrics
   const startupMs = (label: keyof typeof perfRef.current) => {
@@ -683,18 +707,18 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
             <button onClick={()=>{ setErrorMsg(null); setSrc(getUrl(0)); virtualStartRef.current=0; setStartupPhase('preparing'); setTimeout(()=>videoRef.current?.play().catch(()=>{}), 200); }} className="px-4 py-2 bg-primary hover:bg-red-600 text-white rounded-xl text-xs font-bold">Retry</button>
             <button onClick={()=>location.reload()} className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs">Reload</button>
           </div>
-          {decision==='transcode' && <p className="text-[10px] text-slate-500">Transcoder busy? Wait 3s and retry. Try lower quality source.</p>}
+          {decision==='remux' && <p className="text-[10px] text-slate-500">Lossless remux unavailable. The source video codec may not be supported by this browser.</p>}
         </div>
       )}
 
-      {/* Slow-swarm nudge — source bitrate outruns peers; lower rendition fixes it */}
+      {/* Slow-swarm warning — quality is intentionally never reduced. */}
       {slowSwarm && startupPhase === 'playing' && (
         <button
-          onClick={() => { setShowSettings(true); triggerShow(); }}
+          onClick={() => { triggerShow(); }}
           className="absolute top-4 right-4 bg-amber-500/90 hover:bg-amber-400 backdrop-blur rounded-full px-4 py-2 text-xs font-bold text-black shadow-xl z-10"
           title={`Peers deliver ${(swarmSpeed / 1024).toFixed(0)} KB/s but source needs ${(sourceBitrate / 8 / 1024).toFixed(0)} KB/s`}
         >
-          Slow swarm — try {lowerRendition.label} for smooth play
+          Slow swarm — preserving source quality
         </button>
       )}
 
@@ -778,6 +802,29 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
                     </div>
                     {!hasMultipleQualities && <p className="text-[10px] text-slate-500 mt-1">Only source resolution exposed — no fake 1080p for 720p source.</p>}
                   </div>
+                  {decision !== 'direct' && (
+                    <div>
+                      <span className="text-[10px] font-bold tracking-widest text-slate-500 uppercase">A/V Sync</span>
+                      <div className="grid grid-cols-3 gap-1 mt-1">
+                        <button
+                          onClick={() => applyAudioDelay(audioDelayMs - 50)}
+                          className="px-2 py-1.5 rounded-lg text-xs bg-slate-800 text-slate-300 hover:bg-slate-700"
+                          title="Play audio earlier"
+                        >Audio earlier</button>
+                        <button
+                          onClick={() => applyAudioDelay(0)}
+                          className="px-2 py-1.5 rounded-lg text-xs bg-slate-800 text-white hover:bg-slate-700"
+                          title="Reset manual audio offset"
+                        >{audioDelayMs > 0 ? '+' : ''}{audioDelayMs} ms</button>
+                        <button
+                          onClick={() => applyAudioDelay(audioDelayMs + 50)}
+                          className="px-2 py-1.5 rounded-lg text-xs bg-slate-800 text-slate-300 hover:bg-slate-700"
+                          title="Delay audio when it plays ahead of video"
+                        >Audio later</button>
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-1">If voices arrive first, choose Audio later. Each step is 50 ms and resumes at the same position.</p>
+                    </div>
+                  )}
                   <div>
                     <span className="text-[10px] font-bold tracking-widest text-slate-500 uppercase">Playback Speed</span>
                     <div className="grid grid-cols-4 gap-1 mt-1">

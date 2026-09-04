@@ -50,7 +50,7 @@ In production, it is highly recommended to place this app behind a reverse proxy
 
 ### Nginx SSL Configuration Example
 
-Below is a production Nginx block configured to handle HTTP range requests, WebSocket upgrades (needed for Socket.IO stats), and secure CORS:
+Below is a production Nginx block configured to handle HTTP range requests, native WebSocket upgrades, and secure CORS:
 
 ```nginx
 server {
@@ -91,8 +91,8 @@ server {
         proxy_send_timeout 3600s;
     }
 
-    # Socket.IO Gateway (Shared Port with Express Server)
-    location /socket.io/ {
+    # Native WebSocket telemetry (shared port with Express)
+    location /ws {
         proxy_pass http://localhost:5000;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
@@ -119,8 +119,10 @@ environment:
   - TORRENT_TTL_HOURS=24   # Keep inactive sessions alive for 24 hours
 ```
 
-### 2. FFmpeg GPU Acceleration
-If your server possesses an NVIDIA GPU, you can edit `docker/Dockerfile.server` to use a GPU-accelerated base image (e.g. `nvidia/cuda`) and configure the FFmpeg transcode commands inside `Transcoder.ts` to utilize GPU encoders like `h264_nvenc` instead of `libx264`. This offloads CPU occupancy completely!
+### 2. FFmpeg Capacity
+Lumora stream-copies video (`-c:v copy`) and only normalizes audio, so a GPU is
+not required for the supported remux path. Capacity planning should focus on
+network sockets, disk I/O, Redis availability, and the small AAC audio encode.
 
 ---
 

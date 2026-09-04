@@ -1,6 +1,15 @@
-version: '3.8'
-
 services:
+  redis:
+    image: redis:7.4-alpine
+    container_name: lumora-redis
+    command: ["redis-server", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   server:
     build:
       context: ../server
@@ -8,26 +17,37 @@ services:
     container_name: torrent-stream-server
     ports:
       - "5000:5000"
-      - "5001:5001"
     volumes:
       - torrent-cache:/usr/src/app/cache
     environment:
       - PORT=5000
-      - SOCKET_PORT=5001
+      - WS_PATH=/ws
+      - WS_BROADCAST_INTERVAL_MS=500
+      - REDIS_URL=redis://redis:6379
       - CLIENT_URL=http://localhost:5173
-      - MAX_CACHE_SIZE_GB=100
+      - MAX_CACHE_SIZE_GB=20
       - TORRENT_TTL_HOURS=12
       - MAX_TORRENT_SIZE_MB=50
       - CACHE_DIR=/usr/src/app/cache
+      - SUPABASE_URL=${SUPABASE_URL:-}
+      - SUPABASE_SECRET_KEY=${SUPABASE_SECRET_KEY:-}
+    depends_on:
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
   client:
+    container_name: torrent-stream-client
+    ports:
+      - "5173:5173"
     build:
       context: ../client
       dockerfile: ../docker/Dockerfile.client
-    container_name: torrent-stream-client
-    ports:
-      - "5173:80"
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:5000
+        NEXT_PUBLIC_WS_URL: ws://localhost:5000
+        NEXT_PUBLIC_SUPABASE_URL: ${SUPABASE_URL:-}
+        NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:-}
     depends_on:
       - server
     restart: unless-stopped

@@ -37,6 +37,17 @@ export interface TorrentSessionState {
   downloadSpeed: number;
   uploadSpeed: number;
   numPeers: number;
+  bufferedPercent?: number;
+  peerHealth?: {
+    connected: number;
+    unchoked: number;
+    useful: number;
+    ready: number;
+    pendingRequests: number;
+    stalledForMs: number;
+    recoveryAttempts: number;
+    status: 'METADATA_LOADING'|'SEARCHING_PEERS'|'WAITING_FOR_UNCHOKE'|'PEERS_MISSING_WINDOW'|'REQUESTING'|'DOWNLOADING'|'IDLE';
+  };
   downloaded: number;
   uploaded: number;
   files: TorrentFileState[];

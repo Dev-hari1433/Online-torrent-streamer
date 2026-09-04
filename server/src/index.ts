@@ -8,6 +8,9 @@ import { SocketServer } from './websocket/SocketServer';
 import { CleanupWorker } from './cleanup/CleanupWorker';
 import { TorrentManager } from './torrent/TorrentManager';
 import { config } from './config';
+import { RedisStore } from './infra/RedisStore';
+import { SupabaseRepository } from './infra/SupabaseRepository';
+import { optionalSupabaseAuth } from './middleware/supabaseAuth';
 
 const app = express();
 app.set('trust proxy', 1); // Trust Render's reverse proxy for rate limiting
@@ -37,6 +40,7 @@ app.use(
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use(optionalSupabaseAuth);
 
 // Serve API Routes
 app.use('/api/torrents', torrentRoutes);
@@ -50,14 +54,22 @@ app.get('/', (_req, res) => {
     ffprobe: config.FFPROBE_PATH,
     endpoints: {
       health: '/health',
-      torrents: '/api/torrents'
+      torrents: '/api/torrents',
+      websocket: config.WS_PATH,
     }
   });
 });
 
 // Health Check
 app.get('/health', (_req, res) => {
-  res.status(200).json({ status: 'ok', uptime: process.uptime() });
+  res.status(200).json({
+    status: 'ok',
+    uptime: process.uptime(),
+    runtime: 'node-native-tcp-udp',
+    redis: RedisStore.health(),
+    supabase: { enabled: SupabaseRepository.enabled },
+    websocket: { path: config.WS_PATH, intervalMs: config.WS_BROADCAST_INTERVAL_MS },
+  });
 });
 
 // Custom 404 Route

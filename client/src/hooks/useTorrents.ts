@@ -8,6 +8,8 @@ export const useTorrents = () => {
   const torrentsQuery = useQuery({
     queryKey: ['torrents'],
     queryFn: () => apiService.getTorrents(),
+    refetchInterval: 3000,
+    refetchOnWindowFocus: true,
   });
 
   // Mutation to add magnet URL

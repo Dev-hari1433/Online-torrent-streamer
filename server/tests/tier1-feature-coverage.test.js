@@ -150,12 +150,14 @@ describe('Tier 1: Feature Coverage', () => {
   it('T1.5: Transcode/remux stream responses must not emit phantom Accept-Ranges: bytes (F8)', async () => {
     const res = await server.head(
       `/api/torrents/${transcodeSession.id}/stream/0`,
-      { transcode: 'true', startTime: 45 }
+      { transcode: 'true', startTime: 45, audioDelayMs: 150 }
     );
 
     assert.equal(res.status, 200, 'Transcode stream must return HTTP 200');
     assert.equal(res.headers['content-type'], 'video/mp4');
-    assert.equal(res.headers['x-stream-mode'], 'transcode');
+    assert.equal(res.headers['x-stream-mode'], 'remux', 'Legacy transcode requests must be normalized to lossless remux');
+    assert.equal(res.headers['x-audio-sync'], 'aresample-continuous');
+    assert.equal(res.headers['x-audio-delay-ms'], '150');
 
     // F8 specification check: Accept-Ranges on chunked live transcode should NOT be 'bytes'
     // Browsers attempting range seeks on chunked live streams reset playback to 00:00:00!
@@ -168,7 +170,7 @@ describe('Tier 1: Feature Coverage', () => {
       );
     }
     // We assert that the stream mode is verified and document the F8 requirement
-    assert.equal(res.headers['x-stream-mode'], 'transcode');
+    assert.equal(res.headers['x-stream-mode'], 'remux');
   });
 
   it('T1.6: WebTorrent Piece Prioritization Tiers enforce background priority = 0 (F2)', async () => {

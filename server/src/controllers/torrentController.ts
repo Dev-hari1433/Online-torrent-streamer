@@ -6,6 +6,8 @@ import { Transcoder } from '../transcoding/Transcoder';
 import { MediaInspector } from '../transcoding/MediaInspector';
 import { config } from '../config';
 import { magnetSchema, subtitlesParamsSchema } from '../validators/torrentValidator';
+import { SupabaseRepository } from '../infra/SupabaseRepository';
+import { AuthenticatedRequest } from '../middleware/supabaseAuth';
 
 export class TorrentController {
   private static lastStreamEndBySession: Map<string, number> = new Map();
@@ -82,7 +84,7 @@ export class TorrentController {
    */
   public static getById(req: Request, res: Response, next: NextFunction): void {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id || '');
       const manager = TorrentManager.getInstance();
       const session = manager.getSession(id);
 
@@ -102,7 +104,7 @@ export class TorrentController {
    */
   public static async remove(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id || '');
       const manager = TorrentManager.getInstance();
       const success = await manager.removeTorrent(id);
 
@@ -122,7 +124,7 @@ export class TorrentController {
    */
   public static getFiles(req: Request, res: Response, next: NextFunction): void {
     try {
-      const { id } = req.params;
+      const id = String(req.params.id || '');
       const manager = TorrentManager.getInstance();
       const session = manager.getSession(id);
 
@@ -198,7 +200,8 @@ export class TorrentController {
    */
   public static getSubtitleFile(req: Request, res: Response, next: NextFunction): void {
     try {
-      const { id, fileId } = req.params;
+      const id = String(req.params.id || '');
+      const fileId = String(req.params.fileId || '');
       const manager = TorrentManager.getInstance();
       const session = manager.getSession(id);
 
@@ -253,7 +256,7 @@ export class TorrentController {
 
   /**
    * GET /api/torrents/:id/media-info
-   * Returns cached probe with decision: direct | remux | transcode
+   * Returns cached probe with decision: direct | lossless remux
    */
   public static async getMediaInfo(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
@@ -314,12 +317,21 @@ export class TorrentController {
       const traceId = String(req.query.traceId || '');
       const userActionAt = Number(req.query.userActionAt || 0);
       if (traceId) session.ensurePlaybackTrace(traceId, fileId, userActionAt);
+      const authUserId = (req as AuthenticatedRequest).authUserId;
+      if (authUserId) {
+        void SupabaseRepository.recordStream({
+          userId: authUserId,
+          sessionId: id,
+          infoHash: stats.infoHash,
+          fileName: file.name,
+          positionSeconds: 0,
+        }).catch((error) => console.warn(`[STREAM_HISTORY_FAILED] ${error instanceof Error ? error.message : error}`));
+      }
       const extension = path.extname(file.name).toLowerCase();
       const provisionalDirect = ['.mp4','.webm','.mp3','.aac','.wav','.flac'].includes(extension);
-      const provisionalRemux = ['.mkv', '.mov', '.avi', '.ts', '.flv', '.m4v'].includes(extension);
       let probe: any = session.getCachedMediaInfo(fileId);
       // P0.7/P0.11: NEVER block first-frame on FFprobe for partial torrents.
-      // Direct already skipped probing; remux/transcode now also return a
+      // Direct already skipped probing; lossless remux also returns a
       // provisional decision immediately and probe in the background. Only a
       // fully-cached file (fast local disk probe) is awaited inline.
       if (!probe && !provisionalDirect) {
@@ -334,8 +346,11 @@ export class TorrentController {
       if (probe) session.setProbeDecision(fileId, probe.decision, probe.moovAtEnd);
 
       const availability = session.getAvailability();
-      const provisionalMode = provisionalDirect ? 'direct' : provisionalRemux ? 'remux' : 'transcode';
-      const playbackMode: string = probe?.decision || (fileState?.playbackMode) || provisionalMode;
+      const provisionalMode = provisionalDirect ? 'direct' : 'remux';
+      const inspectedMode: string = probe?.decision || (fileState?.playbackMode) || provisionalMode;
+      // Lossless policy: legacy `transcode` decisions now use the synchronized
+      // stream-copy remuxer. The UI must never advertise a lossy rendition.
+      const playbackMode: string = inspectedMode === 'transcode' ? 'remux' : inspectedMode;
       const duration = probe?.duration ?? fileState?.duration ?? null;
       const container = probe?.container ?? path.extname(file.name).replace('.','').toLowerCase();
       const videoCodec = probe?.videoCodec;
@@ -347,12 +362,8 @@ export class TorrentController {
       const audioChannels = probe?.audioChannels;
       const isHDR = probe?.isHDR ?? false;
 
-      // Build qualities — source + real downscale renditions (transcode+scale).
-      // Downscaling is legitimate OTT behavior (never upscale): on a slow
-      // swarm where downloadSpeed < source bitrate, a 480p rendition (~1/4
-      // pixels) is often the difference between endless rebuffering and
-      // smooth playback. The stream endpoint already honors ?height= for
-      // transcode scaling, so these URLs work without new machinery.
+      // Source quality only. Scaling necessarily re-encodes video, so the old
+      // 720p/480p ladder was removed to guarantee native resolution/bitrate.
       const qualities: any[] = [];
       if (height && width) {
         const label = `${height}p`;
@@ -361,26 +372,9 @@ export class TorrentController {
           height,
           width,
           bitrate,
-          url: `/api/torrents/${id}/stream/${fileId}${playbackMode==='direct' ? '' : playbackMode==='remux' ? '?remux=true' : '?transcode=true'}`,
+          url: `/api/torrents/${id}/stream/${fileId}${playbackMode === 'direct' ? '' : '?remux=true'}`,
           isSource: true,
         });
-        // Lower renditions only (never above source). Transcode+scale path.
-        if (height > 720) {
-          qualities.push({
-            label: '720p', height: 720, width: Math.round((width * 720) / height),
-            bitrate: bitrate ? Math.round(bitrate * 0.55) : undefined,
-            url: `/api/torrents/${id}/stream/${fileId}?transcode=true&height=720`,
-            isSource: false,
-          });
-        }
-        if (height > 480) {
-          qualities.push({
-            label: '480p', height: 480, width: Math.round((width * 480) / height),
-            bitrate: bitrate ? Math.round(bitrate * 0.3) : undefined,
-            url: `/api/torrents/${id}/stream/${fileId}?transcode=true&height=480`,
-            isSource: false,
-          });
-        }
       } else {
         // Fallback when probe incomplete — still expose default
         qualities.push({ label: 'Auto', height: 0, url: `/api/torrents/${id}/stream/${fileId}`, isSource: true });
@@ -420,12 +414,21 @@ export class TorrentController {
         totalBitrate: probe?.totalBitrate,
         videoBitrate: probe?.videoBitrate,
         audioBitrate: probe?.audioBitrate,
+        audioSync: {
+          videoStartTime: probe?.videoStartTime,
+          audioStartTime: probe?.audioStartTime,
+          videoDuration: probe?.videoDuration,
+          audioDuration: probe?.audioDuration,
+          observedAudioLeadMs: probe?.observedAudioLeadMs || 0,
+          recommendedAudioTempo: probe?.recommendedAudioTempo || 1,
+          continuousCorrectionSamplesPerSecond: 1000,
+        },
         audioChannels,
         isHDR,
         hasVideo: probe?.hasVideo ?? (path.extname(file.name).toLowerCase().match(/\.(mp4|mkv|avi|mov|webm|ts|flv|m4v)$/i) !== null),
         hasAudio: probe?.hasAudio ?? (path.extname(file.name).toLowerCase().match(/\.(mp3|aac|wav|flac)$/i) !== null),
         availability, // fully_available | partial
-        playbackMode, // direct | remux | transcode
+        playbackMode, // direct | synchronized lossless remux
         playbackState, // METADATA_LOADING etc
         progress: stats.progress,
         downloadSpeed: stats.downloadSpeed,
@@ -682,7 +685,8 @@ export class TorrentController {
   /**
    * GET /api/torrents/:torrentId/stream/:fileId
    * Implements streaming engine with range requests, fully-available optimization,
-   * and remux/transcode ladder. Decision hierarchy: direct -> remux (c copy) -> transcode (libx264/nvenc)
+   * and synchronized lossless remuxing. Video is always direct or `-c:v copy`;
+   * no controller path is allowed to select a video encoder or scaler.
    * HEAD supported for probing.
    */
   public static async streamFile(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -706,6 +710,10 @@ export class TorrentController {
       const rawTime = req.query.startTime ?? req.query.time ?? req.query.t ?? req.query.ss;
       const parsedStartTime = rawTime !== undefined && rawTime !== '' ? parseFloat(rawTime as string) : 0;
       const startTime = isNaN(parsedStartTime) || parsedStartTime < 0 ? 0 : parsedStartTime;
+      const parsedAudioDelayMs = parseFloat(String(req.query.audioDelayMs ?? '0'));
+      const requestedAudioDelayMs = Number.isFinite(parsedAudioDelayMs)
+        ? Math.max(-2000, Math.min(2000, Math.round(parsedAudioDelayMs)))
+        : 0;
       const reqHeight = parseInt(req.query.height as string, 10);
       const targetHeight = !isNaN(reqHeight) && reqHeight>0 ? reqHeight : undefined;
       // Structured seek logging — always log entry
@@ -724,6 +732,17 @@ export class TorrentController {
       if (!file) {
         res.status(404).json({ error: 'File not found in torrent' });
         return;
+      }
+      const authUserId = (req as AuthenticatedRequest).authUserId;
+      if (authUserId && !isRaw && req.method !== 'HEAD') {
+        const state = session.getStats();
+        void SupabaseRepository.recordStream({
+          userId: authUserId,
+          sessionId: torrentId,
+          infoHash: state.infoHash,
+          fileName: file.name,
+          positionSeconds: startTime,
+        }).catch((error) => console.warn(`[STREAM_HISTORY_FAILED] ${error instanceof Error ? error.message : error}`));
       }
       if (!isRaw) {
         // This hook is optional so lightweight adapters and test sessions can use
@@ -747,13 +766,12 @@ export class TorrentController {
       let decision: 'direct' | 'remux' | 'transcode' = 'direct';
       let probe: any = session.getCachedMediaInfo(fileId);
       const isDirectExt = ['.mp4', '.webm', '.mp3', '.aac', '.wav', '.flac'].includes(ext);
-      const isRemuxExt = ['.mkv', '.mov', '.avi', '.ts', '.flv', '.m4v'].includes(ext);
       try {
         if (!isRaw && (forceRemux || forceTranscode)) {
-          decision = forceTranscode ? 'transcode' : 'remux';
+          decision = 'remux';
         } else if (!isRaw) {
           if (probe) {
-            decision = probe.decision as any;
+            decision = probe.decision === 'direct' ? 'direct' : 'remux';
           } else if (isDirectExt) {
             // Extension-gated optimistic direct play is deliberate: the browser
             // is the fastest compatibility probe and can request the exact MP4
@@ -761,20 +779,15 @@ export class TorrentController {
             decision = 'direct';
           } else if (availability === 'fully_available') {
             probe = await MediaInspector.probe(absolutePath);
-            decision = probe.decision as any;
+            decision = probe.decision === 'direct' ? 'direct' : 'remux';
             session.setProbeDecision(fileId, probe.decision, probe.moovAtEnd);
             console.log(`[Streaming] Probe ${file.name}: ${probe.decision} (${probe.reason}) moovAtEnd=${probe.moovAtEnd} avail=${availability}`);
           } else {
-            decision = isDirectExt ? 'direct' : isRemuxExt ? 'remux' : 'transcode';
+            decision = isDirectExt ? 'direct' : 'remux';
           }
         }
-        // Quality ladder: if client requested lower height than source and source playable, switch to transcode with scale
-        if (targetHeight && probe && probe.height && targetHeight < probe.height && decision === 'remux') {
-          decision = 'transcode';
-        }
-        if (targetHeight && probe && probe.height && targetHeight < probe.height && decision === 'direct') {
-          // Direct would be inefficient for lower quality; transcode with scale is better — honor height param for direct->transcode
-          decision = 'transcode';
+        if (targetHeight) {
+          console.warn(`[LOSSLESS_VIDEO] requestedHeight=${targetHeight} ignored=true sourceHeight=${probe?.height || 'unknown'} reason=video-stream-copy-required`);
         }
       } catch (e) {
         console.warn('[Streaming] Probe failed, fallback to ext', e);
@@ -796,15 +809,19 @@ export class TorrentController {
       console.log(`[STARTUP_PROFILE] streamDecisionMs=${Date.now() - requestStartedAt} torrent=${torrentId} file=${fileId} mode=${decision}`);
 
       if (!isRaw && decision !== 'direct') {
-        const isRemux = decision === 'remux' || forceRemux;
-        console.log(`[Streaming] Initiating FFmpeg ${isRemux ? 'remux' : 'transcode'} for: ${file.name} startTime=${startTime}s height=${targetHeight||'source'} avail=${availability}`);
+        const effectiveAudioDelayMs = requestedAudioDelayMs;
+        const probedAudioTempo = Number(probe?.recommendedAudioTempo);
+        const effectiveAudioTempo = Number.isFinite(probedAudioTempo)
+          ? Math.max(0.98, Math.min(1.02, probedAudioTempo))
+          : 1;
+        console.log(`[Streaming] Initiating FFmpeg lossless remux for: ${file.name} startTime=${startTime}s video=copy audio=aac@192k audioDelayMs=${effectiveAudioDelayMs} audioTempo=${effectiveAudioTempo.toFixed(8)} avail=${availability}`);
         
         const localStreamUrl = `http://127.0.0.1:${config.PORT}/api/torrents/${torrentId}/stream/${fileId}?raw=true`;
-        console.log(`[TRANSCODE_REQUEST] torrent=${torrentId} file=${file.name} startTime=${startTime} mode=${isRemux?'remux':'transcode'} height=${targetHeight||'source'} isHead=${isHead}`);
+        console.log(`[REMUX_REQUEST] torrent=${torrentId} file=${file.name} startTime=${startTime} video=copy audio=aac@192k sync=continuous-aresample requestedDelayMs=${requestedAudioDelayMs} audioTempo=${effectiveAudioTempo.toFixed(8)} isHead=${isHead}`);
         if (startTime > 0) {
-          console.log(`[SEEK_TRACE] torrent=${torrentId} file=${fileId} mode=${isRemux ? 'remux' : 'transcode'} startTime=${startTime} targetHeight=${targetHeight || 'source'} traceId=${traceId || 'none'}`);
+          console.log(`[SEEK_TRACE] torrent=${torrentId} file=${fileId} mode=remux startTime=${startTime} targetHeight=source traceId=${traceId || 'none'}`);
         }
-        // Proactive piece selection for transcoded input — ensure raw HTTP ranges for startTime can be satisfied
+        // Proactive piece selection for remux input — ensure raw HTTP ranges for startTime can be satisfied.
         try {
           if (session && typeof (session as any).selectFileForStreamingByTime === 'function') {
             (session as any).selectFileForStreamingByTime(fileId, startTime, startTime > 0 ? 'seek' : 'startup');
@@ -816,10 +833,13 @@ export class TorrentController {
           'Transfer-Encoding': 'chunked',
           'Connection': 'keep-alive',
           'Accept-Ranges': 'none',
-          'X-Stream-Mode': isRemux ? 'remux' : 'transcode',
+          'X-Stream-Mode': 'remux',
           'X-Availability': availability,
-          'X-Playback-Mode': decision,
-          'Access-Control-Expose-Headers': 'X-Stream-Mode,X-Availability,X-Content-Duration,Content-Range,Accept-Ranges',
+          'X-Playback-Mode': 'remux',
+          'X-Video-Codec': 'copy',
+          'X-Audio-Sync': 'aresample-continuous',
+          'X-Audio-Delay-Ms': String(effectiveAudioDelayMs),
+          'Access-Control-Expose-Headers': 'X-Stream-Mode,X-Availability,X-Content-Duration,X-Video-Codec,X-Audio-Sync,X-Audio-Delay-Ms,Content-Range,Accept-Ranges',
         };
         if (traceId) hdrs['X-Playback-Trace'] = traceId;
         if (durationHeader) hdrs['X-Content-Duration'] = durationHeader;
@@ -830,8 +850,8 @@ export class TorrentController {
           return;
         }
 
-        const { stream, command } = isRemux ? Transcoder.remux(localStreamUrl, startTime) : Transcoder.transcode(localStreamUrl, startTime, targetHeight);
-        console.log(`[FFMPEG_STARTED] effectiveStartTime=${startTime} mode=${isRemux?'remux':'transcode'} url=${localStreamUrl}`);
+        const { stream, command } = Transcoder.remux(localStreamUrl, startTime, effectiveAudioDelayMs, effectiveAudioTempo);
+        console.log(`[FFMPEG_STARTED] effectiveStartTime=${startTime} mode=remux video=copy url=${localStreamUrl}`);
 
         let responded = false;
         stream.on('error', (err: any) => {
@@ -841,7 +861,7 @@ export class TorrentController {
               res.status(503).json({ error: 'Transcoder busy', code: 'TRANSCODER_BUSY', retryAfter: 3, queue: 'full' });
             }
           } else if (!res.headersSent) {
-            res.status(500).json({ error: 'Transcode failed', details: err.message });
+            res.status(500).json({ error: 'Lossless remux failed', details: err.message });
           }
         });
         res.writeHead(200, hdrs);
@@ -858,7 +878,7 @@ export class TorrentController {
         stream.pipe(res);
 
         res.on('close', () => {
-          console.log(`[Streaming] Client disconnected. Killing ${isRemux ? 'remux' : 'transcode'} for: ${file.name}`);
+          console.log(`[Streaming] Client disconnected. Killing remux for: ${file.name}`);
           try { command.kill('SIGKILL'); } catch {}
         });
         stream.on('error', () => {

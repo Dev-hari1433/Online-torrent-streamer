@@ -2,7 +2,7 @@
 
 ![Lumora](client/public/logo.svg)
 
-A premium, high-performance OTT streaming platform built on BitTorrent + FFmpeg. **LUMORA** streams magnet links and .torrent files with a Netflix-grade player, luminous design, and intelligent streaming core. Features direct range streaming, fast remux (`-c copy`), controlled transcoding, adaptive piece scheduling, fully-cached optimization, HDR-aware metadata, and real-time swarm analytics.
+A premium, high-performance OTT streaming platform built on BitTorrent + FFmpeg. **LUMORA** streams magnet links and .torrent files with a Netflix-grade player, luminous design, and intelligent streaming core. Features direct range streaming, lossless video remux (`-c:v copy`), continuously synchronized AAC audio, adaptive piece scheduling, fully-cached optimization, HDR-aware metadata, and real-time swarm analytics.
 
 > **Brand:** LUMORA — from *LUMEN* (light) + *AURA* (atmosphere). The aura of cinema light — fast as light, calm as cinema. Premium, short, global, memorable. Domain: `lumora.stream` / `lumora.tv` / `getlumora.com`.
 
@@ -11,9 +11,11 @@ A premium, high-performance OTT streaming platform built on BitTorrent + FFmpeg.
 ## 🚀 Key Features
 
 * **Magnet & Torrent Uploads**: Stream via magnet links or file uploads.
-* **Direct & Transcoded Streaming**: Plays browser-compatible formats natively (using range requests for scrubbing/seeking) and transcodes incompatible formats (e.g. MKV, AVI) to fragmented MP4 on-the-fly using FFmpeg.
+* **Direct & Synchronized Streaming**: Plays browser-compatible formats natively using range requests and remuxes other containers to fragmented MP4. Video is always stream-copied; audio uses bounded clock correction, keyframe-consistent seeks, and an optional ±2-second manual sync adjustment.
 * **Sequential Priority Selection**: Re-prioritizes BitTorrent network pieces dynamically based on the current playhead position.
 * **Dynamic Analytics Dashboard**: Visualizes real-time bandwidth (download/upload speed) and active peer swarm sizing with smooth Recharts area curves.
+* **Redis Fast Path**: Reuses cached `.torrent` metadata for seven days and stores short-lived active-session telemetry without putting media bytes in Redis.
+* **Supabase Persistence**: Server-only catalog writes, authenticated user stream history, and row-level security policies.
 * **Automatic Cache Management**: Cleans up inactive torrents older than TTL and evicts oldest items (LRU) when the cache limit is reached.
 * **Graceful Lifecycle Shutdowns**: Binds to process interrupts to safely cancel network clients and flush memory cache.
 * **Subtitles Conversion**: Dynamically parses SRT subtitle files and converts them to WebVTT streams for native browser rendering.
@@ -23,16 +25,18 @@ A premium, high-performance OTT streaming platform built on BitTorrent + FFmpeg.
 ## 🛠️ Tech Stack
 
 ### Backend
-* **Runtime**: Node.js & TypeScript
+* **Runtime**: Node.js 22 & TypeScript
 * **Server Framework**: Express
-* **P2P Engine**: WebTorrent
-* **Real-time Gateway**: Socket.IO
+* **P2P Engine**: WebTorrent 3 (the maintained successor to the archived `webtorrent-hybrid` package)
+* **State/Cache**: Redis with one multiplexed `ioredis` command connection and dedicated pub/sub connection
+* **Database/Auth**: Supabase PostgreSQL and Auth
+* **Real-time Gateway**: Native WebSockets (`ws`) with one room per infoHash at 500 ms cadence
 * **Validator**: Zod Schema
 * **Transcoder**: FFmpeg & Fluent-FFmpeg
 * **Security**: Express Rate Limiting & Helmet
 
 ### Frontend
-* **UI Framework**: React, Vite & TypeScript
+* **UI Framework**: Next.js App Router, React & TypeScript
 * **Styles**: TailwindCSS (Netflix-inspired custom theme)
 * **API Client**: Axios & TanStack React Query
 * **Media Player**: Video.js
@@ -57,16 +61,17 @@ torrent-stream-platform/
 │   │   ├── controllers/    # Request controllers
 │   │   ├── torrent/        # TorrentManager, TorrentSession & CacheManager
 │   │   ├── transcoding/    # FFmpeg transcoding runner
-│   │   ├── websocket/      # Socket.IO stats broadcaster
+│   │   ├── infra/          # Redis cache and Supabase repository
+│   │   ├── websocket/      # Native ws telemetry rooms
 │   │   ├── cleanup/        # Inactivity and cache LRU sweeper
 │   │   └── middleware/     # Rate limiters & error formatters
 │   ├── package.json
 │   └── tsconfig.json
 └── client/
+    ├── app/                # Next.js App Router entrypoint/providers
     ├── src/
-    │   ├── main.tsx        # React entrypoint
     │   ├── App.tsx         # Routing and view states
-    │   ├── pages/          # Home, Details, Player & Analytics views
+    │   ├── views/          # Home, Details, Player & Analytics views
     │   ├── components/     # VideoPlayer & DashboardCharts
     │   ├── hooks/          # useTorrents & useSocket hooks
     │   ├── context/        # SocketContext provider
@@ -85,8 +90,9 @@ Create a `.env` file inside the `server/` directory:
 ```env
 PORT=5000
 CLIENT_URL=http://localhost:5173
-SOCKET_PORT=5001
-MAX_CACHE_SIZE_GB=100
+WS_PATH=/ws
+WS_BROADCAST_INTERVAL_MS=500
+MAX_CACHE_SIZE_GB=20
 TORRENT_TTL_HOURS=12
 MAX_TORRENT_SIZE_MB=50
 CACHE_DIR=./cache
@@ -97,14 +103,33 @@ METADATA_TIMEOUT_MS=45000
 # router-forwarded value such as 6881 when required by your network.
 TORRENT_PORT=0
 DHT_PORT=0
-TORRENT_MAX_CONNECTIONS=100
+TORRENT_MAX_CONNECTIONS=80
+TORRENT_GLOBAL_MAX_CONNECTIONS=200
+TORRENT_PIPELINE_MIN_REQUESTS=32
+TORRENT_PIPELINE_MAX_REQUESTS=64
 TORRENT_PEX=true
 TORRENT_UPNP=true
 TORRENT_NATPMP=true
+STREAMING_UPLOAD_LIMIT_KBPS=1536
+PLAYBACK_CRITICAL_WINDOW_MB=30
+PLAYBACK_HIGH_WINDOW_MB=30
+PLAYBACK_CRITICAL_REQUEST_MULTIPLIER=3
 # Optional comma-separated override. When omitted, Lumora injects its built-in
 # HTTP/HTTPS/UDP tier-1 fallback tracker set into every public torrent.
 # TORRENT_TRACKERS=udp://tracker.opentrackr.org:1337/announce,http://tracker.opentrackr.org:1337/announce
+
+# Optional production services. Video data is never stored in Redis.
+REDIS_URL=redis://localhost:6379
+REDIS_METADATA_TTL_SECONDS=604800
+REDIS_SESSION_TTL_SECONDS=120
+SUPABASE_URL=
+SUPABASE_SECRET_KEY=
 ```
+
+The Next.js client accepts `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_WS_URL`,
+`NEXT_PUBLIC_SUPABASE_URL`, and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`. Apply
+[`supabase/schema.sql`](supabase/schema.sql) in the Supabase SQL editor before
+enabling catalog/history persistence. Keep `SUPABASE_SECRET_KEY` on the server.
 
 ---
 
@@ -156,6 +181,10 @@ Open **[http://localhost:5173](http://localhost:5173)** to run the application.
 | **GET** | `/api/torrents/:id/stream/:fileId` | Video/Audio stream endpoint (Range support) |
 | **GET** | `/api/torrents/:id/subtitles` | List subtitle tracks in the torrent |
 | **GET** | `/api/torrents/:id/subtitles/:fileId` | Serve subtitles converted to WebVTT |
+
+Direct MP4/WebM responses support `206 Partial Content`. A live FFmpeg remux is
+a non-seekable fragmented-MP4 pipe, so it correctly uses chunked HTTP `200`
+instead of claiming byte-range support it cannot honor.
 
 ---
 

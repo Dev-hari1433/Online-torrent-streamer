@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { AppLayout } from './layouts/AppLayout';
-import { Home } from './pages/Home';
-import { Details } from './pages/Details';
-import { Player } from './pages/Player';
-import { Analytics } from './pages/Analytics';
+import { Home } from './views/Home';
+import { Details } from './views/Details';
+import { Player } from './views/Player';
+import { Analytics } from './views/Analytics';
 import { ToastProvider } from './components/UI/Toast';
 
 type View = 'home' | 'details' | 'player' | 'analytics';

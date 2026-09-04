@@ -48,6 +48,15 @@ export interface PlaybackConfig {
   totalBitrate?: number;
   videoBitrate?: number;
   audioBitrate?: number;
+  audioSync?: {
+    videoStartTime?: number;
+    audioStartTime?: number;
+    videoDuration?: number;
+    audioDuration?: number;
+    observedAudioLeadMs: number;
+    recommendedAudioTempo: number;
+    continuousCorrectionSamplesPerSecond: number;
+  };
   audioChannels?: number;
   isHDR?: boolean;
   hasVideo: boolean;
@@ -58,6 +67,7 @@ export interface PlaybackConfig {
   progress: number;
   downloadSpeed: number;
   numPeers: number;
+  bufferedPercent?: number;
   qualities: QualityOption[];
   sourceQuality: QualityOption | null;
   subtitles: SubtitleTrack[];
@@ -78,6 +88,16 @@ export interface TorrentSession {
   downloadSpeed: number;
   uploadSpeed: number;
   numPeers: number;
+  peerHealth?: {
+    connected: number;
+    unchoked: number;
+    useful: number;
+    ready: number;
+    pendingRequests: number;
+    stalledForMs: number;
+    recoveryAttempts: number;
+    status: 'METADATA_LOADING'|'SEARCHING_PEERS'|'WAITING_FOR_UNCHOKE'|'PEERS_MISSING_WINDOW'|'REQUESTING'|'DOWNLOADING'|'IDLE';
+  };
   downloaded: number;
   uploaded: number;
   files: TorrentFile[];

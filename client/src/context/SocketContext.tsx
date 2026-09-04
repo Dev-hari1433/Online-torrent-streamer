@@ -1,12 +1,13 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
-import { io, Socket } from 'socket.io-client';
+'use client';
+
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { LiveStatsPayload } from '../types';
 
 interface SocketContextProps {
-  socket: Socket | null;
+  socket: WebSocket | null;
   stats: LiveStatsPayload | null;
   connected: boolean;
-  playerStats: Record<string, any>;
+  playerStats: Record<string, unknown>;
   joinPlayer: (torrentId: string) => void;
   leavePlayer: (torrentId: string) => void;
 }
@@ -16,67 +17,97 @@ const SocketContext = createContext<SocketContextProps>({
   stats: null,
   connected: false,
   playerStats: {},
-  joinPlayer: () => {},
-  leavePlayer: () => {},
+  joinPlayer: () => undefined,
+  leavePlayer: () => undefined,
 });
 
 export const useSocket = () => useContext(SocketContext);
 
+function getWebSocketUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_WS_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000';
+  const url = new URL(configured);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.pathname = process.env.NEXT_PUBLIC_WS_PATH || '/ws';
+  url.search = '';
+  return url.toString();
+}
+
 export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [socket, setSocket] = useState<Socket | null>(null);
+  const [socket, setSocket] = useState<WebSocket | null>(null);
   const [stats, setStats] = useState<LiveStatsPayload | null>(null);
   const [connected, setConnected] = useState(false);
-  const [playerStats, setPlayerStats] = useState<Record<string, any>>({});
+  const [playerStats, setPlayerStats] = useState<Record<string, unknown>>({});
+  const desiredRooms = useRef(new Set<string>());
+  const socketRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
-    // Port 5000 is where the Express and Socket.IO server is running by default
-    const socketUrl = import.meta.env.VITE_API_URL || 'http://localhost:5000';
-    const socketInstance = io(socketUrl, {
-      transports: ['websocket'],
-      reconnectionAttempts: 5,
-      reconnectionDelay: 1000,
-    });
+    let stopped = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
 
-    socketInstance.on('connect', () => {
-      console.log('[WebSocket] Connected to stats stream');
-      setConnected(true);
-    });
+    const connect = () => {
+      if (stopped) return;
+      const client = new WebSocket(getWebSocketUrl());
+      socketRef.current = client;
+      setSocket(client);
 
-    socketInstance.on('stats', (payload: any) => {
-      // Compat: server now sends compact sessions; normalize to LiveStatsPayload
-      // Prefer sessionsFull if present for Details page that needs files[]
-      const normalized: LiveStatsPayload = {
-        sessions: payload.sessionsFull || payload.sessions,
-        cache: payload.cache,
-        timestamp: payload.timestamp,
-      };
-      // Also keep compact for header
-      (normalized as any).compact = payload.sessions;
-      setStats(normalized);
-    });
+      client.addEventListener('open', () => {
+        attempt = 0;
+        setConnected(true);
+        for (const torrentId of desiredRooms.current) {
+          client.send(JSON.stringify({ type: 'subscribe', torrentId }));
+        }
+      });
+      client.addEventListener('message', (event) => {
+        try {
+          const payload = JSON.parse(String(event.data));
+          if (payload.type === 'stats') {
+            setStats({ sessions: payload.sessions || [], cache: payload.cache, timestamp: payload.timestamp });
+          } else if (payload.type === 'player-stats' && payload.torrentId) {
+            setPlayerStats((previous) => ({ ...previous, [payload.torrentId]: payload.session }));
+          }
+        } catch (error) {
+          console.warn('[WebSocket] Invalid telemetry message', error);
+        }
+      });
+      client.addEventListener('close', () => {
+        if (socketRef.current === client) socketRef.current = null;
+        setConnected(false);
+        if (!stopped) {
+          const delay = Math.min(10_000, 500 * 2 ** Math.min(attempt++, 5));
+          retryTimer = setTimeout(connect, delay);
+        }
+      });
+      client.addEventListener('error', () => client.close());
+    };
 
-    socketInstance.on('player-stats', (payload: any) => {
-      setPlayerStats(prev => ({ ...prev, [payload.torrentId]: payload.session }));
-    });
-
-    socketInstance.on('disconnect', () => {
-      console.log('[WebSocket] Disconnected from stats stream');
-      setConnected(false);
-    });
-
-    setSocket(socketInstance);
-
+    connect();
     return () => {
-      socketInstance.disconnect();
+      stopped = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      socketRef.current?.close(1000, 'Page closed');
+      socketRef.current = null;
     };
   }, []);
 
-  const joinPlayer = (torrentId: string) => {
-    if (socket) socket.emit('join-player', torrentId);
-  };
-  const leavePlayer = (torrentId: string) => {
-    if (socket) socket.emit('leave-player', torrentId);
-  };
+  const joinPlayer = useCallback((torrentId: string) => {
+    desiredRooms.current.add(torrentId);
+    if (socketRef.current?.readyState === WebSocket.OPEN) {
+      socketRef.current.send(JSON.stringify({ type: 'subscribe', torrentId }));
+    }
+  }, []);
+
+  const leavePlayer = useCallback((torrentId: string) => {
+    desiredRooms.current.delete(torrentId);
+    if (socketRef.current?.readyState === WebSocket.OPEN) {
+      socketRef.current.send(JSON.stringify({ type: 'unsubscribe', torrentId }));
+    }
+    setPlayerStats((previous) => {
+      const next = { ...previous };
+      delete next[torrentId];
+      return next;
+    });
+  }, []);
 
   return (
     <SocketContext.Provider value={{ socket, stats, connected, playerStats, joinPlayer, leavePlayer }}>

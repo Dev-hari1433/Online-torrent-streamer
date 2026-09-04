@@ -1,15 +1,23 @@
 import axios from 'axios';
 import { TorrentSession, TorrentFile, SubtitleTrack } from '../types';
+import { getSupabaseBrowserClient } from '../lib/supabase/client';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL 
-  ? `${import.meta.env.VITE_API_URL}/api`
-  : 'http://localhost:5000/api';
+const SERVER_BASE_URL = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000').replace(/\/$/, '');
+const API_BASE_URL = `${SERVER_BASE_URL}/api`;
 
 const httpClient = axios.create({
   baseURL: API_BASE_URL,
   headers: {
     'Content-Type': 'application/json',
   },
+});
+
+httpClient.interceptors.request.use(async (request) => {
+  const supabase = getSupabaseBrowserClient();
+  if (!supabase) return request;
+  const { data } = await supabase.auth.getSession();
+  if (data.session?.access_token) request.headers.Authorization = `Bearer ${data.session.access_token}`;
+  return request;
 });
 
 export const apiService = {
@@ -135,7 +143,7 @@ export const apiService = {
   /**
    * Gets the video/audio stream URL. Supports direct/remux/transcode hint + quality height + startTime.
    */
-  getStreamUrl(id: string, fileId: string, mode: 'direct' | 'remux' | 'transcode' | boolean = false, startTime: number = 0, targetHeight?: number, traceId?: string, userActionAt?: number): string {
+  getStreamUrl(id: string, fileId: string, mode: 'direct' | 'remux' | 'transcode' | boolean = false, startTime: number = 0, targetHeight?: number, traceId?: string, userActionAt?: number, audioDelayMs?: number): string {
     let url = `${API_BASE_URL}/torrents/${id}/stream/${fileId}`;
     const params: string[] = [];
     if (typeof mode === 'boolean') {
@@ -146,6 +154,7 @@ export const apiService = {
     if (targetHeight && targetHeight>0) params.push(`height=${targetHeight}`);
     if (traceId) params.push(`traceId=${encodeURIComponent(traceId)}`);
     if (userActionAt) params.push(`userActionAt=${encodeURIComponent(String(userActionAt))}`);
+    if (audioDelayMs) params.push(`audioDelayMs=${Math.max(-2000, Math.min(2000, Math.round(audioDelayMs)))}`);
     
     if (params.length > 0) {
       url += `?${params.join('&')}`;
@@ -153,7 +162,7 @@ export const apiService = {
     return url;
   },
 
-  getStreamUrlWithDecision(id: string, fileId: string, decision?: 'direct'|'remux'|'transcode', startTime:number=0, targetHeight?:number, traceId?:string, userActionAt?:number): string {
-    return this.getStreamUrl(id, fileId, decision as any, startTime, targetHeight, traceId, userActionAt);
+  getStreamUrlWithDecision(id: string, fileId: string, decision?: 'direct'|'remux'|'transcode', startTime:number=0, targetHeight?:number, traceId?:string, userActionAt?:number, audioDelayMs?:number): string {
+    return this.getStreamUrl(id, fileId, decision as any, startTime, targetHeight, traceId, userActionAt, audioDelayMs);
   }
 };

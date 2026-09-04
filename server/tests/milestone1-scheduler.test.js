@@ -5,7 +5,7 @@
  * 2. WebTorrent shufflePriority inversion fix (priority strictly 0 for background)
  * 3. Comprehensive wire request cancellation on seek (all in-flight requests outside window cancelled)
  * 4. WebTorrent _critical piece leak purge & _update trigger
- * 5. Multi-tiered piece scheduling (Tier 1: 100 critical, Tier 2: 70, Tier 3: 0) and high/low watermarking
+ * 5. Exclusive 30 MB playback scheduling plus high/low watermarking
  */
 
 const { describe, it, after } = require('node:test');
@@ -50,6 +50,14 @@ function createMockTorrent() {
   torrent.selectedRanges = [];
   torrent.deselectedRanges = [];
   torrent.updateCalls = 0;
+  const tracker = new EventEmitter();
+  tracker.updateCalls = 0;
+  tracker.update = function () { tracker.updateCalls++; };
+  torrent.discovery = {
+    tracker,
+    dhtAnnounceCalls: 0,
+    _dhtAnnounce() { this.dhtAnnounceCalls++; },
+  };
 
   torrent.bitfield = {
     get(i) {
@@ -220,7 +228,7 @@ describe('Milestone 1: WebTorrent Piece Scheduler & Priority Coexistence', () =>
     assert.ok(torrent.updateCalls > initialUpdateCalls, 'torrent._update must be invoked immediately on seek');
   });
 
-  it('Task 4: Multi-tier priority coexistence & high/low watermark throttling', async () => {
+  it('Task 4: Exclusive playback window & high/low watermark throttling', async () => {
     const torrent = createMockTorrent();
     const client = createMockClient(torrent);
     const session = new TorrentSession('test-sess-5', 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567', client);
@@ -238,9 +246,10 @@ describe('Milestone 1: WebTorrent Piece Scheduler & Priority Coexistence', () =>
     const tier1 = torrent.selectedRanges.find(r => r.start === 50 && r.priority === 100);
     assert.ok(tier1, 'Tier 1 seek target window must have priority: 100');
 
-    // Tier 2: Lookahead window must have priority 70
+    // No second lookahead tier while playback is below the safety watermark:
+    // 100% of piece concurrency stays in the strict 30 MB window.
     const tier2 = torrent.selectedRanges.find(r => r.start > 50 && r.priority === 70);
-    assert.ok(tier2, 'Tier 2 lookahead buffer window must have priority: 70');
+    assert.equal(tier2, undefined, 'No priority-70 selection may extend beyond the exclusive playback window');
 
     // Telemetry: Create active playback trace
     const traceId = 'test-trace-watermark';
@@ -278,5 +287,42 @@ describe('Milestone 1: WebTorrent Piece Scheduler & Priority Coexistence', () =>
     });
 
     assert.equal(session.getSchedulerSnapshot().background.suspended, true, 'Background download must suspend immediately upon seek');
+  });
+
+  it('Task 5: retry discovery re-announces tracker and DHT after metadata is already ready', async () => {
+    const torrent = createMockTorrent();
+    const client = createMockClient(torrent);
+    const session = new TorrentSession('test-sess-ready-retry', 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567', client);
+
+    await session.initialize();
+    assert.equal(session.isReady, true);
+
+    const result = session.retryDiscovery();
+    assert.equal(result.ok, true);
+    assert.equal(result.tracker, true);
+    assert.equal(result.dht, true);
+    assert.equal(result.stage, 'RECOVERING_SWARM');
+    assert.equal(torrent.discovery.tracker.updateCalls, 1, 'Ready torrent must re-announce trackers');
+    assert.equal(torrent.discovery.dhtAnnounceCalls, 1, 'Ready torrent must re-announce DHT');
+  });
+
+  it('Task 6: peer health does not mislabel choked wires as playback-ready peers', async () => {
+    const torrent = createMockTorrent();
+    for (const wire of torrent.wires) {
+      wire.peerChoking = true;
+      wire.peerPieces = { get: () => true };
+    }
+    const client = createMockClient(torrent);
+    const session = new TorrentSession('test-sess-peer-health', 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567', client);
+
+    await session.initialize();
+    session.selectFileForStreaming('0', 0, 'playback');
+
+    const health = session.getPeerHealth();
+    assert.equal(health.connected, 2);
+    assert.equal(health.useful, 2);
+    assert.equal(health.unchoked, 0);
+    assert.equal(health.ready, 0);
+    assert.equal(health.status, 'WAITING_FOR_UNCHOKE');
   });
 });

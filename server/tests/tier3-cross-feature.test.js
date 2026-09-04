@@ -140,7 +140,7 @@ describe('Tier 3: Cross-Feature Combinations', () => {
     );
   });
 
-  it('T3.4: Quality selection ladder triggers transcode mode with preserved seek position', async () => {
+  it('T3.4: Requested downscale is ignored so source video remains lossless', async () => {
     const session = new MockTorrentSession({
       fileName: 'source_1080p.mp4',
       fileLength: 100 * 1024 * 1024,
@@ -157,12 +157,13 @@ describe('Tier 3: Cross-Feature Combinations', () => {
       { height: 720, startTime: 120 }
     );
 
-    // Controller shifts decision from direct to transcode when lower height requested
-    assert.equal(res.status, 200);
+    // A Range-capable direct source stays direct; scaling would require lossy
+    // video re-encoding and is intentionally disabled.
+    assert.equal(res.status, 206);
     assert.equal(
       res.headers['x-stream-mode'],
-      'transcode',
-      'Quality step-down must transition stream mode to transcode'
+      'direct',
+      'Quality step-down must not activate a video encoder'
     );
   });
 

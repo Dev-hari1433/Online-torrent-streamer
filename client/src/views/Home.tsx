@@ -20,7 +20,9 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
   const [discovery, setDiscovery] = useState<{id?:string, stage:string, infoHash?:string, elapsedMs?:number, trackersMerged?:number, peersDiscovered?:number, peersConnected?:number, errorCode?:string, errorMsg?:string, show:boolean}>({stage:'IDLE', show:false});
 
   // Use websocket stats if connected, else fall back to React Query fetched data
-  const liveTorrents = stats?.sessions && stats.sessions.length > 0 ? stats.sessions : torrents;
+  // An empty WebSocket list is authoritative. Falling back only when stats is
+  // absent prevents a removed backend session from lingering as a stale card.
+  const liveTorrents = stats?.sessions ?? torrents;
 
   const handleMagnetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -163,6 +165,18 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
     const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  };
+
+  const getActivityLabel = (torrent: typeof liveTorrents[number]) => {
+    if (!torrent.isReady) return 'Connecting to Swarm...';
+    switch (torrent.peerHealth?.status) {
+      case 'SEARCHING_PEERS': return 'Searching for reachable peers...';
+      case 'WAITING_FOR_UNCHOKE': return 'Peers connected • waiting for upload slot';
+      case 'PEERS_MISSING_WINDOW': return 'Peers connected • finding video pieces';
+      case 'REQUESTING': return 'Requesting prioritized video pieces...';
+      case 'DOWNLOADING': return 'Downloading prioritized video buffer';
+      default: return 'Downloading / Seeding';
+    }
   };
 
   return (
@@ -334,7 +348,7 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
                 {/* Progress bar info */}
                 <div className="flex flex-col gap-1.5">
                   <div className="flex justify-between text-xs font-semibold text-slate-300">
-                    <span>{torrent.isReady ? 'Downloading / Seeding' : 'Connecting to Swarm...'}</span>
+                    <span>{getActivityLabel(torrent)}</span>
                     <span>{torrent.progress}%</span>
                   </div>
                   <Progress value={torrent.progress} color={torrent.progress === 100 ? 'success' : 'primary'} />

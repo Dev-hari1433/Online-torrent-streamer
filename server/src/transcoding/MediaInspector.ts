@@ -3,7 +3,7 @@ import { config } from '../config';
 import path from 'path';
 import fs from 'fs';
 
-export type DeliveryDecision = 'direct' | 'remux' | 'transcode';
+export type DeliveryDecision = 'direct' | 'remux';
 export type ContainerKind = 'mp4' | 'webm' | 'mkv' | 'avi' | 'mov' | 'ts' | 'flv' | 'unknown';
 
 export interface AudioTrackInfo { index: number; codec?: string; language?: string; channels?: number; title?: string; }
@@ -34,6 +34,14 @@ export interface MediaProbe {
   totalBitrate?: number;
   videoBitrate?: number;
   audioBitrate?: number;
+  videoStartTime?: number;
+  audioStartTime?: number;
+  videoDuration?: number;
+  audioDuration?: number;
+  /** Positive means the audio timestamp starts before the video timestamp. */
+  observedAudioLeadMs?: number;
+  /** Bounded pitch-preserving tempo used to match audio/video clock duration. */
+  recommendedAudioTempo?: number;
 }
 
 const BROWSER_VIDEO = new Set(['h264', 'avc', 'vp9', 'vp09', 'av1', 'av01']);
@@ -82,6 +90,21 @@ function normalizeAudioCodec(codec?: string): string | undefined {
   if (c.includes('flac')) return 'flac';
   if (c.includes('vorbis')) return 'vorbis';
   return c;
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function streamDuration(stream: any): number | undefined {
+  const direct = finiteNumber(stream?.duration);
+  if (direct !== undefined && direct >= 0) return direct;
+  const tagged = String(stream?.tags?.DURATION || stream?.tags?.duration || '');
+  const match = /^(\d+):(\d+):(\d+(?:\.\d+)?)$/.exec(tagged);
+  if (!match) return undefined;
+  const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+  return Number.isFinite(seconds) ? seconds : undefined;
 }
 
 // Fast moov position check for mp4/mov: scan head 8KB and tail 2MB
@@ -153,8 +176,8 @@ export class MediaInspector {
         hasVideo: ext.match(/\.(mp4|mkv|avi|mov|webm|ts|flv|m4v)$/i) !== null,
         hasAudio: ext.match(/\.(mp3|aac|wav|flac)$/i) !== null,
         isBrowserPlayable: false,
-        decision: ext === '.mp4' || ext === '.webm' ? 'direct' : 'transcode',
-        reason: 'probe failed - fallback to extension',
+        decision: ext === '.mp4' || ext === '.webm' ? 'direct' : 'remux',
+        reason: 'probe failed - lossless stream-copy remux fallback',
       };
 
       // If file doesn't exist or is too small (torrent incomplete), fallback quickly but cache short
@@ -220,6 +243,23 @@ export class MediaInspector {
           const videoBitrate = vStream?.bit_rate ? Number(vStream.bit_rate) : undefined;
           const audioBitrate = aStream?.bit_rate ? Number(aStream.bit_rate) : undefined;
           const totalBitrate = bitrate;
+          const videoStartTime = finiteNumber(vStream?.start_time);
+          const audioStartTime = finiteNumber(aStream?.start_time);
+          const videoDuration = streamDuration(vStream);
+          const audioDuration = streamDuration(aStream);
+          const observedAudioLeadMs = videoStartTime !== undefined && audioStartTime !== undefined
+            ? Math.round((videoStartTime - audioStartTime) * 1000)
+            : 0;
+          const durationRatio = videoDuration && audioDuration
+            ? audioDuration / videoDuration
+            : 1;
+          // Only correct small clock-rate mismatches. Large duration differences
+          // usually mean truncated tracks or bad metadata and must not alter speed.
+          const recommendedAudioTempo = videoDuration && audioDuration
+            && Math.abs(videoDuration - audioDuration) >= 0.05
+            && durationRatio >= 0.98 && durationRatio <= 1.02
+            ? durationRatio
+            : 1;
           // HDR detection
           const colorTransfer = (vStream as any)?.color_transfer;
           const isHDR = colorTransfer && ['smpte2084','arib-std-b67','smpte2084','bt2020'].some(s=> String(colorTransfer).toLowerCase().includes(s));
@@ -246,8 +286,8 @@ export class MediaInspector {
               decision = 'remux';
               reason = 'audio codec ok, container needs remux';
             } else {
-              decision = 'transcode';
-              reason = 'audio codec not browser compatible';
+              decision = 'remux';
+              reason = 'audio codec normalized to synchronized AAC; video remains stream-copy';
             }
           } else if (codecsPlayable) {
             if (container === 'mp4' || container === 'webm') {
@@ -261,8 +301,8 @@ export class MediaInspector {
               reason = 'codecs playable but container fast remux preferred';
             }
           } else {
-            decision = 'transcode';
-            reason = `codecs ${vCodec}/${aCodec} not browser playable`;
+            decision = 'remux';
+            reason = `video ${vCodec || 'unknown'} preserved with stream-copy; audio ${aCodec || 'unknown'} normalized to synchronized AAC`;
           }
 
           const isBrowserPlayable = decision === 'direct';
@@ -270,7 +310,9 @@ export class MediaInspector {
             container, videoCodec: vCodec, audioCodec: aCodec,
             width, height, fps, duration, bitrate, audioChannels, sampleRate,
             hasVideo, hasAudio, isBrowserPlayable, decision, reason, moovAtEnd, size,
-            audioTracks, subtitleStreams, isHDR, totalBitrate, videoBitrate, audioBitrate
+            audioTracks, subtitleStreams, isHDR, totalBitrate, videoBitrate, audioBitrate,
+            videoStartTime, audioStartTime, videoDuration, audioDuration,
+            observedAudioLeadMs, recommendedAudioTempo,
           };
           resolve(probeResult);
         } catch (e) {

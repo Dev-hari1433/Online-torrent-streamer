@@ -60,6 +60,8 @@ interface PlaybackTrace {
 interface TorrentSessionOptions {
   deselect?: boolean;
   onStreamingStateChange?: (active: boolean) => void;
+  onPeerWire?: (wire: any) => boolean;
+  onMetadataResolved?: (infoHash: string, metadata: Buffer, state: TorrentSessionState) => void | Promise<void>;
 }
 
 export class TorrentSession {
@@ -88,6 +90,13 @@ export class TorrentSession {
   private downloadListenerAttached = false;
   private trackerDiagnosticsAttached = false;
   private lastSpeedLogAt = 0;
+  private swarmHealthTimer: NodeJS.Timeout | null = null;
+  private wireConnectedAt = new WeakMap<any, number>();
+  private lastObservedDownloaded = 0;
+  private lastVerifiedDownloadAt = Date.now();
+  private lastSwarmRecoveryAt = 0;
+  private lastStalePeerEvictionAt = 0;
+  private swarmRecoveryAttempts = 0;
   private mediaProbes: Map<string, any> = new Map(); // fileId -> MediaProbe
   private mediaProbePromises: Map<string, Promise<any>> = new Map();
   private playbackTraces: Map<string, PlaybackTrace> = new Map();
@@ -455,6 +464,7 @@ export class TorrentSession {
 
         this.torrent = this.client.add(this.input as any, addOpts as any);
         const torrentAny: any = this.torrent;
+        this.configureTorrentWirePipeline(torrentAny);
 
         console.log(`[TORRENT_SESSION_CREATED] id=${this.id} infoHash=${torrentAny.infoHash || parsed?.infoHash || 'pending'} name=${torrentAny.name || 'unknown'}`);
         console.log(`[PEX_STATUS] enabled=${config.TORRENT_PEX && !torrentAny.private} configured=${config.TORRENT_PEX} private=${!!torrentAny.private}`);
@@ -491,13 +501,30 @@ export class TorrentSession {
 
         // Per-tracker logging (WebTorrent 'wire' for peers, 'warning' for tracker)
         torrentAny.on('wire', (wire: any, addr: string) => {
+          // WebTorrent normally rejects its own peer id before this event. Keep
+          // a defensive guard because NAT hairpinning and overlapping dev
+          // processes can otherwise produce a convincing but useless "1 peer".
+          if (wire?.peerId && wire.peerId === (this.client as any)?.peerId) {
+            console.warn(`[SELF_PEER_REJECTED] peer=${addr || wire.remoteAddress || 'unknown'}`);
+            try { wire.destroy?.(); } catch {}
+            return;
+          }
+          if (this.options.onPeerWire && !this.options.onPeerWire(wire)) return;
+          this.wireConnectedAt.set(wire, Date.now());
+          this.tunePeerWire(torrentAny, wire, addr);
           this.discoveryState.peersDiscovered++;
           this.discoveryState.peersConnected = torrentAny.numPeers ?? this.discoveryState.peersDiscovered;
           console.log(`[PEER_DISCOVERED] peer=${addr || wire.remoteAddress || 'unknown'} totalDiscovered=${this.discoveryState.peersDiscovered} connected=${this.discoveryState.peersConnected}`);
           console.log(`[PEERS_CONNECTED] ${this.discoveryState.peersConnected}`);
           if (this.discoveryState.peersConnected === 1) console.log(`[METADATA_REQUEST_SENT] first peer connected, requesting metadata`);
           wire.once?.('unchoke', () => {
-            console.log(`[PEER_UNCHOKED] peer=${addr || wire.remoteAddress || 'unknown'} connected=${torrentAny.numPeers || 0} downloadSpeed=${Math.round((torrentAny.downloadSpeed || 0) / 1024)}KB/s`);
+            try { torrentAny._update?.(); } catch {}
+            console.log(`[PEER_UNCHOKED] peer=${addr || wire.remoteAddress || 'unknown'} connected=${torrentAny.numPeers || 0} downloadSpeed=${Math.round((torrentAny.downloadSpeed || 0) / 1024)}KB/s pipelineTarget=${config.TORRENT_PIPELINE_MIN_REQUESTS}-${config.TORRENT_PIPELINE_MAX_REQUESTS}`);
+          });
+          wire.once?.('close', () => {
+            queueMicrotask(() => {
+              this.discoveryState.peersConnected = Math.max(0, torrentAny.numPeers || 0);
+            });
           });
         });
 
@@ -552,6 +579,13 @@ export class TorrentSession {
           this.buildFilesList();
           this.configurePrimaryVideoSelection();
           this.attachDownloadAccounting();
+          this.startSwarmHealthWatchdog();
+          const metadata = torrentAny.torrentFile;
+          if (metadata && this.options.onMetadataResolved) {
+            const metadataBuffer = Buffer.isBuffer(metadata) ? metadata : Buffer.from(metadata);
+            Promise.resolve(this.options.onMetadataResolved(torrentAny.infoHash, metadataBuffer, this.getStats()))
+              .catch((error) => console.warn(`[METADATA_PERSIST_FAILED] infoHash=${torrentAny.infoHash} error=${error instanceof Error ? error.message : error}`));
+          }
           this.startupTimer = setTimeout(() => this.prioritizeStartup(), 50);
           // Zero-peer watchdog: metadata without peers means tracker/DHT
           // discovery failed. Re-announce once after 25s; if still nothing,
@@ -559,12 +593,12 @@ export class TorrentSession {
           const watchdog = setTimeout(() => {
             try {
               if (this.isReady && !this.isFullyAvailable()
-                && (torrentAny.numPeers || 0) === 0 && this.discoveryState.peersDiscovered === 0) {
+                && (torrentAny.numPeers || 0) === 0) {
                 console.warn(`[SWARM_WARNING] id=${this.id} zero peers 25s after metadata — re-announcing trackers+DHT`);
                 this.retryDiscovery();
                 const retryTimer = setTimeout(() => {
                   try {
-                    if ((torrentAny.numPeers || 0) === 0 && this.discoveryState.peersDiscovered === 0) {
+                    if ((torrentAny.numPeers || 0) === 0) {
                       this.discoveryState.failedStage = 'PEER_DISCOVERY';
                       this.discoveryState.lastError = 'No peers found for this torrent (trackers + DHT returned nothing). The swarm may be dead/private — try a different torrent. Seeding cannot start without downloading first.';
                       console.error(`[LIKELY_INACTIVE_SWARM] id=${this.id} infoHash=${torrentAny.infoHash}`);
@@ -651,11 +685,23 @@ export class TorrentSession {
 
   public retryDiscovery(): { ok: boolean; tracker: boolean; dht: boolean; stage: string } {
     const torrentAny: any = this.torrent;
-    if (!torrentAny || torrentAny.destroyed || this.isReady) {
-      return { ok: this.isReady, tracker: false, dht: false, stage: this.isReady ? 'METADATA_RECEIVED' : 'SESSION_NOT_ACTIVE' };
+    if (!torrentAny || torrentAny.destroyed) {
+      return { ok: false, tracker: false, dht: false, stage: 'SESSION_NOT_ACTIVE' };
     }
+    const { tracker, dht } = this.performDiscoveryRecovery('manual retry');
+    if (!this.isReady) this.discoveryStartAt = Date.now();
+    this.discoveryState.stage = this.isReady ? 'RECOVERING_SWARM' : 'RETRYING_DISCOVERY';
+    this.discoveryState.failedStage = undefined;
+    this.discoveryState.lastError = undefined;
+    if (!this.isReady) this.discoveryState.elapsedMs = 0;
+    console.log(`[RETRY_DISCOVERY] id=${this.id} trackerReannounce=${tracker} dhtReannounce=${dht}`);
+    return { ok: tracker || dht, tracker, dht, stage: this.discoveryState.stage };
+  }
 
-    const discovery: any = torrentAny.discovery;
+  /** Re-announce an existing swarm, including sessions whose metadata is ready. */
+  private performDiscoveryRecovery(reason: string): { tracker: boolean; dht: boolean } {
+    const torrentAny: any = this.torrent;
+    const discovery: any = torrentAny?.discovery;
     let tracker = false;
     let dht = false;
     try {
@@ -677,14 +723,15 @@ export class TorrentSession {
     } catch (error: any) {
       console.warn(`[RETRY_DHT_FAILED] ${error?.message || error}`);
     }
-
-    this.discoveryStartAt = Date.now();
-    this.discoveryState.stage = 'RETRYING_DISCOVERY';
-    this.discoveryState.failedStage = undefined;
-    this.discoveryState.lastError = undefined;
-    this.discoveryState.elapsedMs = 0;
-    console.log(`[RETRY_DISCOVERY] id=${this.id} trackerReannounce=${tracker} dhtReannounce=${dht}`);
-    return { ok: tracker || dht, tracker, dht, stage: this.discoveryState.stage };
+    try {
+      torrentAny?._updateInterest?.();
+      torrentAny?._update?.();
+      torrentAny?._drain?.();
+    } catch {}
+    this.lastSwarmRecoveryAt = Date.now();
+    this.swarmRecoveryAttempts++;
+    console.log(`[SWARM_RECOVERY] reason=${reason} attempt=${this.swarmRecoveryAttempts} tracker=${tracker} dht=${dht} connected=${torrentAny?.numPeers || 0}`);
+    return { tracker, dht };
   }
 
   /**
@@ -711,9 +758,7 @@ export class TorrentSession {
         isMetadataReady: false,
         playbackMode: ['.mp4', '.webm', '.mp3', '.aac', '.wav', '.flac'].includes(ext)
           ? 'direct'
-          : ['.mkv', '.mov', '.avi', '.ts', '.flv', '.m4v'].includes(ext)
-            ? 'remux'
-            : 'transcode',
+          : 'remux',
       };
 
       return fileState;
@@ -868,6 +913,68 @@ export class TorrentSession {
   }
 
   /**
+   * WebTorrent already uses the BitTorrent-standard 16KiB block size. Its
+   * default request queue is speed-derived and starts at only two blocks,
+   * which under-fills high-bandwidth/high-latency peers. Clamp only the speed
+   * value used while its internal scheduler computes queue depth, preserving
+   * real throughput metrics everywhere else.
+   */
+  private configureTorrentWirePipeline(torrentAny: any): void {
+    if (!torrentAny || torrentAny.__lumoraPipelineConfigured || typeof torrentAny._updateWire !== 'function') return;
+    const blockSize = 16 * 1024;
+    const minRequests = Math.min(config.TORRENT_PIPELINE_MIN_REQUESTS, config.TORRENT_PIPELINE_MAX_REQUESTS);
+    const maxRequests = Math.max(config.TORRENT_PIPELINE_MIN_REQUESTS, config.TORRENT_PIPELINE_MAX_REQUESTS);
+    // WebTorrent's queue formula is 2 + ceil(bytesPerSecond / blockSize).
+    const minSchedulerSpeed = Math.max(blockSize, (minRequests - 2) * blockSize);
+    const maxSchedulerSpeed = Math.max(minSchedulerSpeed, (maxRequests - 2) * blockSize);
+    const originalUpdateWire = torrentAny._updateWire;
+
+    torrentAny._updateWire = function tunedUpdateWire(wire: any): any {
+      if (!wire || wire.type === 'webSeed' || typeof wire.downloadSpeed !== 'function') {
+        return originalUpdateWire.call(this, wire);
+      }
+      const realDownloadSpeed = wire.downloadSpeed;
+      wire.downloadSpeed = function pipelineDownloadSpeed(): number {
+        const measured = Math.max(0, Number(realDownloadSpeed.call(wire)) || 0);
+        return Math.min(maxSchedulerSpeed, Math.max(minSchedulerSpeed, measured));
+      };
+      try {
+        return originalUpdateWire.call(this, wire);
+      } finally {
+        wire.downloadSpeed = realDownloadSpeed;
+      }
+    };
+    torrentAny.__lumoraPipelineConfigured = true;
+    console.log(`[WIRE_PIPELINE] blockSize=${blockSize} requestDepth=${minRequests}-${maxRequests} mode=adaptive-clamped`);
+  }
+
+  /** Apply the per-socket controls available to Node without mutating the OS. */
+  private tunePeerWire(torrentAny: any, wire: any, addr: string): void {
+    let peer: any = null;
+    try {
+      peer = addr ? torrentAny?._peers?.get?.(addr) : null;
+      if (!peer && torrentAny?._peers?.values) {
+        peer = [...torrentAny._peers.values()].find((candidate: any) => candidate?.wire === wire);
+      }
+    } catch {}
+
+    const socket = peer?.conn;
+    let noDelay = false;
+    let keepAlive = false;
+    try {
+      if (typeof socket?.setNoDelay === 'function') {
+        socket.setNoDelay(true);
+        noDelay = true;
+      }
+      if (typeof socket?.setKeepAlive === 'function') {
+        socket.setKeepAlive(true, 30_000);
+        keepAlive = true;
+      }
+    } catch {}
+    console.log(`[WIRE_TUNING] peer=${addr || wire?.remoteAddress || 'unknown'} transport=${wire?.type || 'unknown'} tcpNoDelay=${noDelay} keepAlive=${keepAlive} tcpFastOpen=os-managed blockSize=16384 pipeline=${config.TORRENT_PIPELINE_MIN_REQUESTS}-${config.TORRENT_PIPELINE_MAX_REQUESTS}`);
+  }
+
+  /**
    * Attach to torrent-discovery's native Node tracker client. WebTorrent's
    * public `trackerAnnounce` event intentionally omits the announce URL and
    * scrape counts, so listening here is necessary for useful operations logs.
@@ -917,7 +1024,18 @@ export class TorrentSession {
     if (this.downloadListenerAttached || !this.torrent) return;
     this.downloadListenerAttached = true;
     try {
+      const recordVerifiedProgress = () => {
+        const downloaded = Math.max(0, Number(this.torrent?.downloaded) || 0);
+        if (downloaded <= this.lastObservedDownloaded) return;
+        this.lastObservedDownloaded = downloaded;
+        this.lastVerifiedDownloadAt = Date.now();
+        if (this.discoveryState.stage === 'RECOVERING_SWARM') {
+          this.discoveryState.stage = 'METADATA_RECEIVED';
+        }
+      };
+      (this.torrent as any).on('verified', recordVerifiedProgress);
       this.torrent.on('download', (bytes: number) => {
+        recordVerifiedProgress();
         this.recordAvailablePlaybackPieces();
         if(!this.startupMetrics.firstPieceAt && this.torrent && this.torrent.downloaded > 0){
           this.startupMetrics.firstPieceAt = Date.now();
@@ -939,6 +1057,123 @@ export class TorrentSession {
       });
       (this.torrent as any).on('wire', (wire:any)=>{ console.log(`[PEER] new wire ${wire.remoteAddress || 'unknown'} total=${(this.torrent as any).numPeers}`); });
     } catch {}
+  }
+
+  private wireHasSelectedPiece(wire: any): boolean {
+    if (!wire?.peerPieces?.get || !this.torrent) return false;
+    const bitfield: any = (this.torrent as any).bitfield;
+    for (const selection of this.activePrioritySelections) {
+      for (let piece = selection.start; piece <= selection.end; piece++) {
+        try {
+          if (!bitfield?.get?.(piece) && wire.peerPieces.get(piece)) return true;
+        } catch {
+          break;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** A connection counts as playback-ready only when it is unchoked and owns a selected piece. */
+  public getPeerHealth(): NonNullable<TorrentSessionState['peerHealth']> {
+    const torrentAny: any = this.torrent;
+    const wires: any[] = (torrentAny?.wires || []).filter((wire: any) => wire && !wire.destroyed);
+    let unchoked = 0;
+    let useful = 0;
+    let ready = 0;
+    let pendingRequests = 0;
+    for (const wire of wires) {
+      const isUnchoked = wire.peerChoking === false;
+      const hasSelectedPiece = this.wireHasSelectedPiece(wire);
+      if (isUnchoked) unchoked++;
+      if (hasSelectedPiece) useful++;
+      if (isUnchoked && hasSelectedPiece) ready++;
+      pendingRequests += Array.isArray(wire.requests) ? wire.requests.length : 0;
+    }
+
+    let status: NonNullable<TorrentSessionState['peerHealth']>['status'] = 'IDLE';
+    if (!this.isReady) status = 'METADATA_LOADING';
+    else if (wires.length === 0) status = 'SEARCHING_PEERS';
+    else if (useful === 0) status = 'PEERS_MISSING_WINDOW';
+    else if (unchoked === 0) status = 'WAITING_FOR_UNCHOKE';
+    else if (ready > 0 && Math.max(0, Number(torrentAny?.downloadSpeed) || 0) >= 16 * 1024) status = 'DOWNLOADING';
+    else if (pendingRequests > 0) status = 'REQUESTING';
+
+    return {
+      connected: wires.length,
+      unchoked,
+      useful,
+      ready,
+      pendingRequests,
+      stalledForMs: Math.max(0, Date.now() - this.lastVerifiedDownloadAt),
+      recoveryAttempts: this.swarmRecoveryAttempts,
+      status,
+    };
+  }
+
+  /**
+   * Re-announces a metadata-ready torrent when the selected playback window is
+   * stalled. Choked/non-useful wires are rotated only after a longer grace
+   * period; this preserves healthy peers while preventing two dead wires from
+   * masquerading forever as a working swarm.
+   */
+  private startSwarmHealthWatchdog(): void {
+    if (this.swarmHealthTimer) clearInterval(this.swarmHealthTimer);
+    const torrentAny: any = this.torrent;
+    this.lastObservedDownloaded = Math.max(0, Number(torrentAny?.downloaded) || 0);
+    this.lastVerifiedDownloadAt = Date.now();
+    this.swarmHealthTimer = setInterval(() => {
+      const activeTorrent: any = this.torrent;
+      if (!activeTorrent || activeTorrent.destroyed || !this.isReady || this.isFullyAvailable()) return;
+      if (this.activePrioritySelections.length === 0) return;
+
+      const now = Date.now();
+      const downloaded = Math.max(0, Number(activeTorrent.downloaded) || 0);
+      if (downloaded > this.lastObservedDownloaded) {
+        this.lastObservedDownloaded = downloaded;
+        this.lastVerifiedDownloadAt = now;
+        if (this.discoveryState.stage === 'RECOVERING_SWARM') this.discoveryState.stage = 'METADATA_RECEIVED';
+        return;
+      }
+
+      const health = this.getPeerHealth();
+      this.discoveryState.peersConnected = health.connected;
+      if (health.stalledForMs < config.SWARM_STALL_REANNOUNCE_MS) return;
+
+      try {
+        activeTorrent._updateInterest?.();
+        activeTorrent._update?.();
+      } catch {}
+
+      if (now - this.lastSwarmRecoveryAt >= config.SWARM_STALL_REANNOUNCE_MS) {
+        this.discoveryState.stage = 'RECOVERING_SWARM';
+        this.performDiscoveryRecovery(`no verified pieces for ${Math.round(health.stalledForMs / 1000)}s; status=${health.status}`);
+      }
+
+      if (health.stalledForMs < config.SWARM_STALL_PEER_EVICT_MS
+        || health.ready > 0
+        || now - this.lastStalePeerEvictionAt < config.SWARM_STALL_PEER_EVICT_MS) return;
+
+      let evicted = 0;
+      for (const wire of [...(activeTorrent.wires || [])]) {
+        const connectedAt = this.wireConnectedAt.get(wire) || this.lastVerifiedDownloadAt;
+        const oldEnough = now - connectedAt >= config.SWARM_STALL_PEER_EVICT_MS;
+        const hasSelectedPiece = this.wireHasSelectedPiece(wire);
+        if (oldEnough && (wire.peerChoking !== false || !hasSelectedPiece)) {
+          try {
+            wire.destroy?.();
+            evicted++;
+          } catch {}
+        }
+      }
+      if (evicted > 0) {
+        this.lastStalePeerEvictionAt = now;
+        console.warn(`[STALE_PEERS_ROTATED] id=${this.id} evicted=${evicted} previousConnected=${health.connected} status=${health.status}`);
+        const retry = setTimeout(() => this.performDiscoveryRecovery('stale peers rotated'), 250);
+        retry.unref?.();
+      }
+    }, 5000);
+    this.swarmHealthTimer.unref?.();
   }
 
   private recordAvailablePlaybackPieces(): void {
@@ -1266,8 +1501,6 @@ export class TorrentSession {
    * Returns current statistics of the torrent session.
    */
   public getStats(): TorrentSessionState {
-    this.lastAccessed = new Date(); // Update access time when queried
-
     if (!this.torrent || !this.isReady) {
       const pendingName = this.discoveryState.infoHash
         ? `Resolving magnet ${this.discoveryState.infoHash.slice(0, 8)}...`
@@ -1281,6 +1514,7 @@ export class TorrentSession {
         downloadSpeed: 0,
         uploadSpeed: 0,
         numPeers: 0,
+        bufferedPercent: 0,
         downloaded: 0,
         uploaded: 0,
         files: [],
@@ -1312,6 +1546,8 @@ export class TorrentSession {
       downloadSpeed: this.torrent.downloadSpeed,
       uploadSpeed: this.torrent.uploadSpeed,
       numPeers: this.torrent.numPeers,
+      bufferedPercent: this.getBufferedPercent(),
+      peerHealth: this.getPeerHealth(),
       downloaded: this.torrent.downloaded,
       uploaded: this.torrent.uploaded,
       files: files,
@@ -1319,6 +1555,18 @@ export class TorrentSession {
       lastAccessed: this.lastAccessed,
       isReady: true,
     };
+  }
+
+  /** Buffer safety expressed against the 60-second resume watermark. */
+  public getBufferedPercent(): number {
+    let bufferedSeconds = 0;
+    for (const traceId of this.activeTraceByFile.values()) {
+      const telemetry = this.playbackTraces.get(traceId)?.telemetry;
+      if (telemetry && Date.now() - telemetry.updatedAt < 30_000) {
+        bufferedSeconds = Math.max(bufferedSeconds, telemetry.bufferedSeconds || 0);
+      }
+    }
+    return Math.round(Math.min(100, (bufferedSeconds / config.PLAYBACK_BACKGROUND_RESUME_SECONDS) * 10000)) / 100;
   }
 
   /**
@@ -1413,6 +1661,21 @@ export class TorrentSession {
     this.activePrioritySelections = keep;
   }
 
+  /** Replace the old playhead window while retaining independent container metadata ranges. */
+  private clearPlaybackPrioritySelections(): void {
+    if (!this.torrent) return;
+    const torrentAny: any = this.torrent;
+    const keep: typeof this.activePrioritySelections = [];
+    for (const selection of this.activePrioritySelections) {
+      if (selection.role === 'metadata') {
+        keep.push(selection);
+      } else {
+        try { torrentAny._deselect(selection.start, selection.end, true); } catch {}
+      }
+    }
+    this.activePrioritySelections = keep;
+  }
+
   private addPrioritySelection(role: SelectionRole, start: number, end: number, priority: number): void {
     if (!this.torrent || start > end) return;
     const torrentAny: any = this.torrent;
@@ -1429,7 +1692,9 @@ export class TorrentSession {
         suspended: this.backgroundSuspended,
         policy: 'suspended during startup/seek/low buffer; restored after healthy buffer',
       },
-      active: this.activePrioritySelections.map(selection => ({ ...selection })),
+      active: this.activePrioritySelections
+        .map(selection => ({ ...selection }))
+        .sort((a, b) => b.priority - a.priority || a.start - b.start),
       peerPipelines: {
         wires: torrentAny?.wires?.length || 0,
         outstandingRequests,
@@ -1451,7 +1716,10 @@ export class TorrentSession {
       if (!wire || !Array.isArray(wire.requests)) continue;
       for (const request of [...wire.requests]) {
         if (!request) continue;
-        if (request.piece < keepStart || request.piece > keepEnd) {
+        const isContainerMetadata = this.activePrioritySelections.some(selection =>
+          selection.role === 'metadata' && request.piece >= selection.start && request.piece <= selection.end
+        );
+        if (!isContainerMetadata && (request.piece < keepStart || request.piece > keepEnd)) {
           try {
             wire.cancel(request.piece, request.offset, request.length);
             cancelled++;
@@ -1503,16 +1771,16 @@ export class TorrentSession {
     if (startPiece > endPiece || startPiece < 0 || isNaN(startPiece)) return;
     const plan = this.getWindowPlan(fileId);
     const megabyte = 1024 * 1024;
-    // Keep the next 15-30MB at the front of the queue, then retain a lower
-    // priority 30-100MB sliding lookahead. Selecting is non-blocking: the HTTP
-    // response still flushes as soon as its first torrent blocks arrive.
-    const highAheadBytes = role === 'metadata'
+    // Strict playback window: the first 25MB is critical, 25-60MB is high,
+    // and no remaining torrent pieces are selected until browser telemetry
+    // confirms that the safety buffer is healthy.
+    const criticalAheadBytes = role === 'metadata'
       ? Math.max(pieceLength, windowBytesOverride || plan.targetBytes)
-      : plan.stability === 'high' ? 30 * megabyte : 15 * megabyte;
+      : Math.max(pieceLength, Math.floor(config.PLAYBACK_CRITICAL_WINDOW_MB * megabyte));
     const totalAheadBytes = role === 'metadata'
-      ? highAheadBytes
-      : plan.stability === 'high' ? 100 * megabyte : plan.stability === 'medium' ? 60 * megabyte : 30 * megabyte;
-    const immediateEnd = Math.min(endPiece, startPiece + Math.max(1, Math.ceil(highAheadBytes / pieceLength)) - 1);
+      ? criticalAheadBytes
+      : Math.max(criticalAheadBytes, Math.floor(config.PLAYBACK_HIGH_WINDOW_MB * megabyte));
+    const immediateEnd = Math.min(endPiece, startPiece + Math.max(1, Math.ceil(criticalAheadBytes / pieceLength)) - 1);
     const windowEnd = Math.min(endPiece, startPiece + Math.max(1, Math.ceil(totalAheadBytes / pieceLength)) - 1);
     // P0: Duplicate suppression — server auto-startup + client prioritize(0)
     // arrive ~50ms apart for the identical window. Re-clearing + re-selecting
@@ -1536,9 +1804,8 @@ export class TorrentSession {
       return;
     }
     if (role === 'metadata') this.clearPrioritySelections('metadata');
-    else if (role === 'buffer') this.clearPrioritySelections('buffer');
-    else this.clearPrioritySelections();
-    const cancelled = role === 'seek' ? this.cancelObsoleteRequests(startPiece, windowEnd) : 0;
+    else this.clearPlaybackPrioritySelections();
+    const cancelled = role === 'metadata' ? 0 : this.cancelObsoleteRequests(startPiece, windowEnd);
 
     const activeTraceId = this.activeTraceByFile.get(fileId);
     const trace = activeTraceId ? this.playbackTraces.get(activeTraceId) : null;
@@ -1558,8 +1825,8 @@ export class TorrentSession {
       return;
     }
 
-    if (activeTraceId && ['startup', 'playback', 'seek'].includes(role)) {
-      this.suspendBackgroundDownload(role === 'seek' ? 'seek target' : 'playback-critical request');
+    if (role === 'startup' || role === 'playback' || role === 'seek') {
+      this.suspendBackgroundDownload(role === 'seek' ? 'seek target' : 'strict playhead window');
     }
 
     if (role === 'metadata') {
@@ -1569,23 +1836,20 @@ export class TorrentSession {
       this.addPrioritySelection(role, startPiece, immediateEnd, 100);
       // Tier 2: Adaptive buffer lookahead window (priority: 70)
       if (immediateEnd < windowEnd) this.addPrioritySelection(role, immediateEnd + 1, windowEnd, 70);
-    } else if (role === 'buffer') {
-      // Tier 2: Adaptive buffer lookahead window (priority: 70)
-      this.addPrioritySelection(role, startPiece, windowEnd, 70);
     } else {
       // Tier 1: Immediate playback/startup window (priority: 100, critical)
       this.addPrioritySelection(role, startPiece, immediateEnd, 100);
-      // Tier 2: Adaptive buffer lookahead window (priority: 70)
+      // Tier 2: 25-60MB high-priority window (priority: 70)
       if (immediateEnd < windowEnd) this.addPrioritySelection(role, immediateEnd + 1, windowEnd, 70);
     }
 
     // WebTorrent distributes outstanding block requests across all unchoked wires.
     // Mark several critical pieces at once so acquisition is pipelined rather than
     // waiting for one whole piece before the next becomes eligible.
-    // P0.5: scale parallel window with swarm depth — 8 on thin swarms, up to 16
-    // when 100Mbps wifi + healthy peers allow real parallel fetch.
-    const parallelWidth = plan.peers >= 4 && plan.throughputRatio >= 2 ? 15 : 7;
-    const parallelEnd = Math.min(windowEnd, startPiece + parallelWidth);
+    // Triple the critical dispatch fan-out over the old 8/16-piece baseline.
+    const baselinePieces = plan.peers >= 4 && plan.throughputRatio >= 2 ? 16 : 8;
+    const parallelPieceCount = baselinePieces * config.PLAYBACK_CRITICAL_REQUEST_MULTIPLIER;
+    const parallelEnd = Math.min(immediateEnd, startPiece + parallelPieceCount - 1);
 
     // Purge WebTorrent _critical piece leaks so startup pieces (0..15) or prior seek targets
     // do not remain critical forever.
@@ -1610,7 +1874,7 @@ export class TorrentSession {
     }
 
     const offsetEnd = Math.min(file.length - 1, safeStartByte + totalAheadBytes - 1);
-    console.log(`[SCHEDULER] role=${role} time=${trace?.telemetry.currentTime ?? 'unknown'}s mediaRange=${safeStartByte}-${offsetEnd} fileOffset=${fileOffset} torrentPieces=${startPiece}-${windowEnd} highThroughPiece=${immediateEnd} parallelCritical=${startPiece}-${parallelEnd} cancelled=${cancelled} priorities=${this.activePrioritySelections.map(s=>`${s.start}-${s.end}@${s.priority}`).join(',')} background=${this.backgroundSuspended?'suspended':'priority0'} dl=${Math.round(plan.downloadSpeed/1024)}KB/s bitrate=${(plan.bitrate/1e6).toFixed(2)}Mbps ratio=${plan.throughputRatio.toFixed(2)} peers=${plan.peers} stability=${plan.stability} highAhead=${highAheadBytes}B lookahead=${totalAheadBytes}B`);
+    console.log(`[SCHEDULER] role=${role} time=${trace?.telemetry.currentTime ?? 'unknown'}s mediaRange=${safeStartByte}-${offsetEnd} fileOffset=${fileOffset} torrentPieces=${startPiece}-${windowEnd} criticalThroughPiece=${immediateEnd} parallelCritical=${startPiece}-${parallelEnd} criticalMultiplier=${config.PLAYBACK_CRITICAL_REQUEST_MULTIPLIER} cancelled=${cancelled} priorities=${this.activePrioritySelections.map(s=>`${s.start}-${s.end}@${s.priority}`).join(',')} background=${this.backgroundSuspended?'suspended':'priority0'} dl=${Math.round(plan.downloadSpeed/1024)}KB/s bitrate=${(plan.bitrate/1e6).toFixed(2)}Mbps ratio=${plan.throughputRatio.toFixed(2)} peers=${plan.peers} stability=${plan.stability} criticalAhead=${criticalAheadBytes}B lookahead=${totalAheadBytes}B`);
   }
 
   /**
@@ -1618,6 +1882,10 @@ export class TorrentSession {
    */
   private cleanupTorrent(): void {
     this.markStreamingActivity(false);
+    if (this.swarmHealthTimer) {
+      clearInterval(this.swarmHealthTimer);
+      this.swarmHealthTimer = null;
+    }
     if (this.torrent) {
       try {
         this.torrent.destroy();
@@ -1646,6 +1914,10 @@ export class TorrentSession {
     if (this.backgroundResumeTimer) {
       clearTimeout(this.backgroundResumeTimer);
       this.backgroundResumeTimer = null;
+    }
+    if (this.swarmHealthTimer) {
+      clearInterval(this.swarmHealthTimer);
+      this.swarmHealthTimer = null;
     }
     this.markStreamingActivity(false);
     this.clearPrioritySelections();

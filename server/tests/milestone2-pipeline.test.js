@@ -233,7 +233,7 @@ describe('Milestone 2: Backend HTTP Range, Non-Linear Alignment & FFmpeg Pipelin
       assert.equal(res.headers['accept-ranges'], 'none', 'Accept-Ranges must be none for chunked live transcode');
       assert.equal(res.headers['content-type'], 'video/mp4');
       assert.equal(res.headers['transfer-encoding'], 'chunked');
-      assert.equal(res.headers['x-stream-mode'], 'transcode');
+      assert.equal(res.headers['x-stream-mode'], 'remux', 'Legacy transcode requests must preserve video through remux');
     });
 
     it('4.2: Remux stream sets Accept-Ranges: none (NEVER bytes)', async () => {

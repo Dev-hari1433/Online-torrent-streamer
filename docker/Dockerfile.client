@@ -1,25 +1,31 @@
-# Stage 1: Build React Web App
-FROM node:20-alpine AS builder
-
+FROM node:22-alpine AS dependencies
 WORKDIR /usr/src/app
+COPY package*.json ./
+RUN npm ci --ignore-scripts
 
-COPY package*.json tsconfig.json tsconfig.node.json vite.config.ts tailwind.config.js postcss.config.js index.html ./
-
-# Install dependencies
-RUN npm install --ignore-scripts
-
+FROM node:22-alpine AS builder
+WORKDIR /usr/src/app
+COPY --from=dependencies /usr/src/app/node_modules ./node_modules
 COPY . .
-
-# Build Vite app
+ARG NEXT_PUBLIC_API_URL=http://localhost:5000
+ARG NEXT_PUBLIC_WS_URL=ws://localhost:5000
+ARG NEXT_PUBLIC_SUPABASE_URL=
+ARG NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=
+ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
+ENV NEXT_PUBLIC_WS_URL=$NEXT_PUBLIC_WS_URL
+ENV NEXT_PUBLIC_SUPABASE_URL=$NEXT_PUBLIC_SUPABASE_URL
+ENV NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=$NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
 RUN npm run build
 
-# Stage 2: Serve via Nginx
-FROM nginx:alpine
-
-# Copy built static files to Nginx directory
-COPY --from=builder /usr/src/app/dist /usr/share/nginx/html
-
-# Expose Nginx port
-EXPOSE 80
-
-CMD ["nginx", "-g", "daemon off;"]
+FROM node:22-alpine AS runner
+WORKDIR /usr/src/app
+ENV NODE_ENV=production
+ENV HOSTNAME=0.0.0.0
+ENV PORT=5173
+RUN addgroup --system --gid 1001 nodejs && adduser --system --uid 1001 nextjs
+COPY --from=builder --chown=nextjs:nodejs /usr/src/app/public ./public
+COPY --from=builder --chown=nextjs:nodejs /usr/src/app/.next/standalone ./
+COPY --from=builder --chown=nextjs:nodejs /usr/src/app/.next/static ./.next/static
+USER nextjs
+EXPOSE 5173
+CMD ["node", "server.js"]

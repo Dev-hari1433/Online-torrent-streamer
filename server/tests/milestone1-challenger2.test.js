@@ -313,13 +313,19 @@ describe('Challenger 2: WebTorrent Scheduler & Coexistence Verification', () => 
       });
       assert.equal(session.getSchedulerSnapshot().background.suspended, false);
 
-      // 2. Pieces 1/2 remain in an active startup window; 500/750 are background.
+      // 2. Keep requests from the current strict playhead window; 500/750 are
+      // speculative background. Old startup pieces behind the playhead are no
+      // longer protected by design.
+      const activeWindow = session.getSchedulerSnapshot().active.find(s => s.role === 'buffer' && s.priority === 100);
+      assert.ok(activeWindow, 'Current critical playhead window must exist');
+      const activePiece0 = activeWindow.start;
+      const activePiece1 = Math.min(activeWindow.end, activeWindow.start + 1);
       torrent.wires[0].requests = [
-        { piece: 1, offset: 0, length: 16384 },
+        { piece: activePiece0, offset: 0, length: 16384 },
         { piece: 500, offset: 0, length: 16384 },
       ];
       torrent.wires[1].requests = [
-        { piece: 2, offset: 0, length: 16384 },
+        { piece: activePiece1, offset: 0, length: 16384 },
         { piece: 750, offset: 0, length: 16384 },
       ];
 
@@ -333,8 +339,8 @@ describe('Challenger 2: WebTorrent Scheduler & Coexistence Verification', () => 
 
       assert.ok(wire0Cancelled.includes(500), 'Wire 0 should cancel background piece 500');
       assert.ok(wire1Cancelled.includes(750), 'Wire 1 should cancel background piece 750');
-      assert.ok(!wire0Cancelled.includes(1), 'Wire 0 must NOT cancel active playback piece 1');
-      assert.ok(!wire1Cancelled.includes(2), 'Wire 1 must NOT cancel active playback piece 2');
+      assert.ok(!wire0Cancelled.includes(activePiece0), 'Wire 0 must NOT cancel the active playhead piece');
+      assert.ok(!wire1Cancelled.includes(activePiece1), 'Wire 1 must NOT cancel the active playhead piece');
     });
   });
 

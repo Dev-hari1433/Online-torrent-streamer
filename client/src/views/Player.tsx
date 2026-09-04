@@ -34,7 +34,7 @@ export const Player: React.FC<PlayerProps> = ({
   const { joinPlayer, leavePlayer } = useSocket();
   const [isTheater, setIsTheater] = useState(false);
   useEffect(() => { joinPlayer(torrentId); return () => leavePlayer(torrentId); }, [torrentId]);
-  const decision = (playback?.playbackMode as any) || (isTranscoding ? 'transcode' : 'direct');
+  const decision = (playback?.playbackMode as any) || (isTranscoding ? 'remux' : 'direct');
   const probe = playback?.probe;
   const availability = playback?.availability;
 
@@ -62,7 +62,7 @@ export const Player: React.FC<PlayerProps> = ({
             <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold uppercase tracking-wider ${decision==='direct'?'bg-emerald-500/10 border-emerald-500/30 text-emerald-400':decision==='remux'?'bg-amber-500/10 border-amber-500/30 text-amber-400':'bg-primary/10 border-primary/30 text-red-400'}`}>{decision}</span>
             {availability==='fully_available' && <span className="px-2 py-0.5 rounded-full border text-[10px] font-bold uppercase tracking-wider bg-blue-500/10 border-blue-500/30 text-blue-400">Fully Cached</span>}
             {playback?.duration && <span className="px-2 py-0.5 rounded-full border text-[10px] font-mono bg-slate-800 border-slate-700 text-slate-300">{Math.floor(playback.duration/3600)>0? `${Math.floor(playback.duration/3600)}:${String(Math.floor(playback.duration%3600/60)).padStart(2,'0')}:${String(Math.floor(playback.duration%60)).padStart(2,'0')}`: `${Math.floor(playback.duration/60)}:${String(Math.floor(playback.duration%60)).padStart(2,'0')}`} • Full Timeline</span>}
-            <span>{probe ? `${probe.container} • ${probe.videoCodec||'unknown'}/${probe.audioCodec||'unknown'}${probe.width?` • ${probe.width}x${probe.height}`:''} • ${probe.reason}` : (isTranscoding ? 'FFmpeg Real-time Transcode' : 'Direct Play')}</span>
+            <span>{probe ? `${probe.container} • ${probe.videoCodec||'unknown'}/${probe.audioCodec||'unknown'}${probe.width?` • ${probe.width}x${probe.height}`:''} • ${probe.reason}` : (isTranscoding ? 'FFmpeg Lossless Remux' : 'Direct Play')}</span>
           </p>
         </div>
       )}
@@ -97,8 +97,8 @@ export const Player: React.FC<PlayerProps> = ({
               <h4 className="font-bold text-slate-200 text-sm">Streaming Performance Tips</h4>
               <p className="text-xs text-slate-400 leading-relaxed">
                 {decision==='transcode'
-                  ? 'Re-encoding via FFmpeg libx264 muyfast — seeks restart transcode (~1-2s). Prefer remux when possible.'
-                  : decision==='remux' ? 'Fast remux -c copy (no re-encode) — seeks ~0.5s, 95% less CPU than transcode.'
+                  ? 'Legacy compatibility request uses lossless video stream-copy; resolution and native video bitrate are preserved.'
+                  : decision==='remux' ? 'Synchronized remux: video stream-copy plus AAC audio timestamp correction. No video quality loss.'
                   : 'Direct range streaming — seeks instant, zero server CPU. Bitrate-adaptive piece scheduler prioritizes next window.'}
               </p>
             </div>

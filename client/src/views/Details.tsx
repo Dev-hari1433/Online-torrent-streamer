@@ -19,7 +19,12 @@ export const Details: React.FC<DetailsProps> = ({ torrentId, onBack, onNavigate 
   const [isRetrying, setIsRetrying] = useState(false);
 
   // Find the live stats for this torrent from websocket
-  const liveDetails = stats?.sessions?.find((s) => s.id === torrentId) || detailsData;
+  const liveSession = stats?.sessions?.find((s) => s.id === torrentId);
+  // Dashboard messages intentionally omit files; keep the API metadata while
+  // overlaying the 500 ms swarm counters from WebSocket.
+  const liveDetails = detailsData
+    ? { ...detailsData, ...liveSession, files: detailsData.files }
+    : liveSession;
 
   const formatBytes = (bytes: number) => {
     if (bytes === 0) return '0 B';
