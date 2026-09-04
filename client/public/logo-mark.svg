@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Lumora mark">
+  <defs>
+    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff2e55"/>
+      <stop offset="55%" stop-color="#ff6b3d"/>
+      <stop offset="100%" stop-color="#ffb84d"/>
+    </linearGradient>
+    <linearGradient id="g2" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff2e55"/>
+      <stop offset="100%" stop-color="#ffb84d"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%">
+      <stop offset="0%" stop-color="#ff2e55" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#ff2e55" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- glow -->
+  <circle cx="50" cy="50" r="46" fill="url(#glow)"/>
+  <!-- base -->
+  <circle cx="50" cy="50" r="36" fill="#0a0a0f" stroke="#1e1e24" stroke-width="1.5"/>
+  <!-- inner aperture / L -->
+  <g stroke="url(#g)" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <!-- stylized L as aperture blade -->
+    <path d="M 32 30 L 32 68 L 68 68" stroke-width="7.5" />
+    <!-- luminous accent dot + blade hint -->
+    <path d="M 46 30 L 68 30 L 68 52" stroke-width="7.5" opacity="0.18"/>
+  </g>
+  <circle cx="68" cy="30" r="6.5" fill="url(#g2)" />
+  <circle cx="68" cy="30" r="2.2" fill="white" opacity="0.9"/>
+</svg>

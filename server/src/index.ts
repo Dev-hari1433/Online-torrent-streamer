@@ -13,6 +13,13 @@ const app = express();
 app.set('trust proxy', 1); // Trust Render's reverse proxy for rate limiting
 const server = http.createServer(app);
 
+// Warm the process-wide DHT routing table before the first magnet arrives.
+// This is intentionally fire-and-forget so HTTP startup is never blocked by
+// external bootstrap routers.
+TorrentManager.getInstance().warmup().catch((error) => {
+  console.warn('[DHT_WARMUP_FAILED]', error?.message || error);
+});
+
 // Apply Security Middlewares
 app.use(
   helmet({

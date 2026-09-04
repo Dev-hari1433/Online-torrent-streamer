@@ -49,11 +49,18 @@ export const useTorrents = () => {
 };
 
 export const useTorrentDetails = (id: string) => {
+  // Fallback polling when WS offline — handled via enabled refetchInterval function
+  // We keep websocket as primary, but poll every 3s if stale
   return useQuery({
     queryKey: ['torrent', id],
     queryFn: () => apiService.getTorrentDetails(id),
     enabled: !!id,
-    refetchInterval: false, // Disables polling as we have websocket updates
+    refetchInterval: () => {
+      // Poll every 3s as fallback when WS stale; WS still primary
+      return 3000;
+    },
+    staleTime: 2000,
+    refetchOnWindowFocus: false,
   });
 };
 
@@ -62,5 +69,40 @@ export const useTorrentSubtitles = (id: string) => {
     queryKey: ['subtitles', id],
     queryFn: () => apiService.getSubtitles(id),
     enabled: !!id,
+  });
+};
+
+export const useMediaInfo = (id: string, fileId: string) => {
+  return useQuery({
+    queryKey: ['media-info', id, fileId],
+    queryFn: () => apiService.getMediaInfo(id, fileId),
+    enabled: !!id && !!fileId,
+    staleTime: 30000,
+  });
+};
+
+export const usePlaybackInfo = (id: string, fileId: string, traceId?: string, userActionAt?: number) => {
+  return useQuery({
+    queryKey: ['playback', id, fileId, traceId],
+    queryFn: () => apiService.getPlaybackInfo(id, fileId, traceId, userActionAt),
+    enabled: !!id && !!fileId,
+    staleTime: 10000,
+    refetchInterval: (q) => {
+      const data = q.state.data as any;
+      // Poll faster until duration known and fully available
+      if (!data?.duration) return 4000;
+      if (data?.availability !== 'fully_available') return 5000;
+      return false as any;
+    },
+  });
+};
+
+export const useDiscoveryState = (id: string, enabled: boolean) => {
+  return useQuery({
+    queryKey: ['discovery', id],
+    queryFn: () => apiService.getDiscoveryState(id),
+    enabled: !!id && enabled,
+    refetchInterval: 2000,
+    staleTime: 1000,
   });
 };

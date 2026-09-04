@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 120" role="img" aria-label="Lumora light">
+  <defs>
+    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff2e55"/>
+      <stop offset="55%" stop-color="#ff6b3d"/>
+      <stop offset="100%" stop-color="#ffb84d"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(0,10)">
+    <circle cx="50" cy="50" r="36" fill="white" stroke="#e2e8f0" stroke-width="1.5"/>
+    <g stroke="url(#g)" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M 32 30 L 32 68 L 68 68" stroke-width="7.5"/>
+      <path d="M 46 30 L 68 30 L 68 52" stroke-width="7.5" opacity="0.18"/>
+    </g>
+    <circle cx="68" cy="30" r="6.5" fill="url(#g)"/>
+    <circle cx="68" cy="30" r="2.2" fill="white" opacity="0.95"/>
+  </g>
+  <g font-family="Outfit, Inter, sans-serif" dominant-baseline="middle">
+    <text x="112" y="66" font-size="54" font-weight="800" letter-spacing="0.06em" fill="#0f172a">LUM<tspan fill="url(#g)">O</tspan>RA</text>
+    <text x="112" y="92" font-size="11.5" font-weight="600" letter-spacing="0.38em" fill="#64748b">CINEMATIC STREAM</text>
+  </g>
+</svg>

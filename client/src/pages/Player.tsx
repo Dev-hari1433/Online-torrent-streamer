@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
-import { useTorrentSubtitles } from '../hooks/useTorrents';
-import { VideoPlayer } from '../components/VideoPlayer';
+import React, { useState, useEffect } from 'react';
+import { useTorrentSubtitles, usePlaybackInfo } from '../hooks/useTorrents';
+import { ModernPlayer } from '../components/ModernPlayer';
 import { ChevronLeft, Info, HelpCircle } from 'lucide-react';
+import { useSocket } from '../context/SocketContext';
 
 import { ErrorBoundary } from '../components/ErrorBoundary';
 
@@ -10,7 +11,10 @@ interface PlayerProps {
   fileId: string;
   fileName: string;
   isTranscoding: boolean;
+  initialMode?: 'direct' | 'remux' | 'transcode';
   duration?: number;
+  traceId?: string;
+  playbackActionAt?: number;
   onBack: () => void;
 }
 
@@ -19,11 +23,20 @@ export const Player: React.FC<PlayerProps> = ({
   fileId,
   fileName,
   isTranscoding,
+  initialMode,
   duration,
+  traceId,
+  playbackActionAt,
   onBack,
 }) => {
   const { data: subtitles = [] } = useTorrentSubtitles(torrentId);
+  const { data: playback } = usePlaybackInfo(torrentId, fileId, traceId, playbackActionAt);
+  const { joinPlayer, leavePlayer } = useSocket();
   const [isTheater, setIsTheater] = useState(false);
+  useEffect(() => { joinPlayer(torrentId); return () => leavePlayer(torrentId); }, [torrentId]);
+  const decision = (playback?.playbackMode as any) || (isTranscoding ? 'transcode' : 'direct');
+  const probe = playback?.probe;
+  const availability = playback?.availability;
 
   return (
     <div className="flex flex-col gap-6">
@@ -45,22 +58,28 @@ export const Player: React.FC<PlayerProps> = ({
           <h2 className="text-xl md:text-2xl font-extrabold text-white truncate" title={fileName}>
             {fileName}
           </h2>
-          <p className="text-xs text-slate-400 mt-1">
-            Mode: {isTranscoding ? 'FFmpeg Real-time Transcode' : 'Direct Play'}
+          <p className="text-xs text-slate-400 mt-1 flex items-center gap-2 flex-wrap">
+            <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold uppercase tracking-wider ${decision==='direct'?'bg-emerald-500/10 border-emerald-500/30 text-emerald-400':decision==='remux'?'bg-amber-500/10 border-amber-500/30 text-amber-400':'bg-primary/10 border-primary/30 text-red-400'}`}>{decision}</span>
+            {availability==='fully_available' && <span className="px-2 py-0.5 rounded-full border text-[10px] font-bold uppercase tracking-wider bg-blue-500/10 border-blue-500/30 text-blue-400">Fully Cached</span>}
+            {playback?.duration && <span className="px-2 py-0.5 rounded-full border text-[10px] font-mono bg-slate-800 border-slate-700 text-slate-300">{Math.floor(playback.duration/3600)>0? `${Math.floor(playback.duration/3600)}:${String(Math.floor(playback.duration%3600/60)).padStart(2,'0')}:${String(Math.floor(playback.duration%60)).padStart(2,'0')}`: `${Math.floor(playback.duration/60)}:${String(Math.floor(playback.duration%60)).padStart(2,'0')}`} • Full Timeline</span>}
+            <span>{probe ? `${probe.container} • ${probe.videoCodec||'unknown'}/${probe.audioCodec||'unknown'}${probe.width?` • ${probe.width}x${probe.height}`:''} • ${probe.reason}` : (isTranscoding ? 'FFmpeg Real-time Transcode' : 'Direct Play')}</span>
           </p>
         </div>
       )}
 
-      {/* Core Player Frame */}
+      {/* Core Player Frame — ModernPlayer (Vidstack-style native) */}
       <div className={`w-full ${isTheater ? 'max-w-none px-0' : ''}`}>
         <ErrorBoundary>
-          <VideoPlayer
+          <ModernPlayer
             torrentId={torrentId}
             fileId={fileId}
             fileName={fileName}
             subtitles={subtitles}
             isTranscoding={isTranscoding}
+            initialMode={initialMode}
             duration={duration}
+            traceId={traceId}
+            playbackActionAt={playbackActionAt}
             onTheaterModeToggle={(mode) => setIsTheater(mode)}
           />
         </ErrorBoundary>
@@ -77,9 +96,10 @@ export const Player: React.FC<PlayerProps> = ({
             <div className="flex flex-col gap-1">
               <h4 className="font-bold text-slate-200 text-sm">Streaming Performance Tips</h4>
               <p className="text-xs text-slate-400 leading-relaxed">
-                {isTranscoding
-                  ? 'FFmpeg is transcoding this MKV/AVI video to MP4 on-the-fly. Seeking/dragging the scrubber bar will cause the server to re-transcode from the new position, causing a 1-2 second buffering lag.'
-                  : 'This video is playing in Direct Play mode. Seeking and scrubbing should be immediate and smooth as it utilizes browser range requests directly.'}
+                {decision==='transcode'
+                  ? 'Re-encoding via FFmpeg libx264 muyfast — seeks restart transcode (~1-2s). Prefer remux when possible.'
+                  : decision==='remux' ? 'Fast remux -c copy (no re-encode) — seeks ~0.5s, 95% less CPU than transcode.'
+                  : 'Direct range streaming — seeks instant, zero server CPU. Bitrate-adaptive piece scheduler prioritizes next window.'}
               </p>
             </div>
           </div>

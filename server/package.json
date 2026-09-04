@@ -1,12 +1,14 @@
 {
-  "name": "torrent-stream-server",
+  "name": "lumora-server",
   "version": "1.0.0",
-  "description": "Torrent Streaming Platform Server",
+  "description": "LUMORA Cinematic Stream — Premium OTT Torrent Streaming Server",
   "main": "dist/index.js",
   "scripts": {
     "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "test": "node --test tests/*.test.js",
+    "test:e2e": "node tests/run-e2e.js"
   },
   "dependencies": {
     "cors": "^2.8.5",

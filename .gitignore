@@ -9,3 +9,8 @@ cache/
 .git/
 .vscode/
 *.local
+*.log
+.agents/
+session-*.md
+/server/test-upload.js
+/server/test-video.js

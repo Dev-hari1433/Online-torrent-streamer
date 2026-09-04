@@ -1,6 +1,6 @@
 import React from 'react';
 import { useSocket } from '../context/SocketContext';
-import { Play, Activity, HardDrive, Wifi, WifiOff } from 'lucide-react';
+import { Activity, HardDrive, Wifi, WifiOff } from 'lucide-react';
 
 interface AppLayoutProps {
   children: React.ReactNode;
@@ -30,12 +30,11 @@ export const AppLayout: React.FC<AppLayoutProps> = ({ children, activeTab, onTab
       <header className="sticky top-0 z-40 bg-background/80 backdrop-blur-md border-b border-slate-900/80 px-6 py-4 flex items-center justify-between">
         <div className="flex items-center gap-8">
           <div className="flex items-center gap-2 cursor-pointer select-none" onClick={() => onTabChange('home')}>
-            <div className="bg-primary p-2 rounded-xl flex items-center justify-center">
-              <Play className="w-5 h-5 fill-white text-white translate-x-[1px]" />
-            </div>
+            <img src="/logo-mark.svg" alt="Lumora" className="w-9 h-9 rounded-xl shadow-lg" />
             <span className="font-extrabold text-lg tracking-wider text-slate-100 font-sans">
-              ANTIGRAVITY<span className="text-primary font-light">STREAM</span>
+              LUM<span className="text-transparent bg-clip-text" style={{backgroundImage:'linear-gradient(90deg,#ff2e55,#ffb84d)'}}>O</span>RA
             </span>
+            <span className="hidden sm:inline text-[10px] tracking-[0.28em] font-semibold text-slate-500 ml-1">CINEMATIC STREAM</span>
           </div>
 
           {/* Navigation Items */}
@@ -115,8 +114,14 @@ export const AppLayout: React.FC<AppLayoutProps> = ({ children, activeTab, onTab
       </main>
 
       {/* Footer bar */}
-      <footer className="border-t border-slate-900/80 py-6 text-center text-xs text-slate-500">
-        <p>© 2026 Antigravity Stream Player. Built with React & Node.js.</p>
+      <footer className="border-t border-slate-900/80 py-6 text-center text-xs text-slate-500 flex flex-col items-center gap-2">
+        <div className="flex items-center gap-2">
+          <img src="/logo-mark.svg" alt="Lumora" className="w-5 h-5 rounded-md" />
+          <span className="font-semibold tracking-widest text-slate-400">LUMORA</span>
+          <span className="text-slate-600">•</span>
+          <span>Premium Cinematic Streaming</span>
+        </div>
+        <p>© 2026 LUMORA. Luminous speed • Crafted for cinema.</p>
       </footer>
     </div>
   );

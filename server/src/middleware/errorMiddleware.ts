@@ -3,6 +3,8 @@ import { ZodError } from 'zod';
 
 export interface AppError extends Error {
   status?: number;
+  code?: string;
+  discoveryState?: any;
 }
 
 /**
@@ -33,11 +35,15 @@ export const errorMiddleware = (
 
   console.error(`[Error] Request to ${req.method} ${req.url} failed:`, err);
 
-  const statusCode = err.status || 500;
+  const statusCode = (err as any).status || 500;
   const message = err.message || 'Internal Server Error';
+  const code = (err as any).code;
+  const discoveryState = (err as any).discoveryState;
 
   res.status(statusCode).json({
     error: message,
+    ...(code && { code }),
+    ...(discoveryState && { discoveryState }),
     ...(process.env.NODE_ENV !== 'production' && { stack: err.stack }),
   });
 };

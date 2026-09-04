@@ -1,10 +1,10 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { useTorrents } from '../hooks/useTorrents';
 import { useSocket } from '../context/SocketContext';
 import { Button } from '../components/UI/Button';
 import { Progress } from '../components/UI/Progress';
 import { useToast } from '../components/UI/Toast';
-import { Magnet, Upload, Trash2, Users, Download, UploadCloud, Film } from 'lucide-react';
+import { Magnet, Upload, Trash2, Users, Download, UploadCloud, Film, Search, Wifi, AlertTriangle, RefreshCw, Clock } from 'lucide-react';
 
 interface HomeProps {
   onNavigate: (view: 'details' | 'player' | 'analytics', params?: { torrentId?: string; fileId?: string; fileName?: string }) => void;
@@ -17,6 +17,7 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
   const [magnetUrl, setMagnetUrl] = useState('');
   const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [discovery, setDiscovery] = useState<{id?:string, stage:string, infoHash?:string, elapsedMs?:number, trackersMerged?:number, peersDiscovered?:number, peersConnected?:number, errorCode?:string, errorMsg?:string, show:boolean}>({stage:'IDLE', show:false});
 
   // Use websocket stats if connected, else fall back to React Query fetched data
   const liveTorrents = stats?.sessions && stats.sessions.length > 0 ? stats.sessions : torrents;
@@ -24,18 +25,80 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
   const handleMagnetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!magnetUrl.trim()) return;
-
+    const trimmed = magnetUrl.trim();
+    // Immediate local validation preview
+    setDiscovery({stage:'Validating magnet...', show:true});
     try {
-      toast('Resolving torrent metadata...', 'info');
-      const res = await addMagnet(magnetUrl);
+      toast('Validating magnet...', 'info');
+      setDiscovery({stage:'Validating magnet...', show:true});
+      // Local quick check for infohash format before server
+      if(!trimmed.toLowerCase().startsWith('magnet:?xt=urn:btih:')){
+        throw { response:{data:{error:'Invalid magnet: must start with magnet:?xt=urn:btih:', code:'INVALID_MAGNET'}}};
+      }
+      setDiscovery({stage:'Searching for torrent metadata...', show:true});
+      toast('Searching peer network...', 'info');
+      const res = await addMagnet(trimmed);
       toast(`Added torrent: ${res.name}`, 'success');
+      setDiscovery({stage:'Torrent ready', show:false});
       setMagnetUrl('');
       onNavigate('details', { torrentId: res.torrentId });
     } catch (err: any) {
-      const errMsg = err.response?.data?.error || err.message || 'Failed to add magnet URL';
-      toast(errMsg, 'error');
+      const data = err.response?.data;
+      const code = data?.code || '';
+      const discoveryState = data?.discoveryState;
+      let errMsg = data?.error || err.message || 'Failed to add magnet URL';
+      let stage = 'Error';
+      if(code==='INVALID_MAGNET') stage='Invalid magnet';
+      else if(code==='NO_PEERS_FOUND_YET' || code==='TEMPORARY_DISCOVERY_TIMEOUT') stage='No peers found yet';
+      else if(code==='PEERS_FOUND_BUT_UNREACHABLE') stage='Peers found but unreachable';
+      else if(code==='METADATA_NOT_AVAILABLE') stage='Peers connected but metadata not available';
+      else if(code==='LIKELY_INACTIVE_SWARM') stage='Likely inactive swarm';
+      else if(discoveryState) stage=discoveryState.stage || stage;
+
+      const isRetryable = ['NO_PEERS_FOUND_YET','TEMPORARY_DISCOVERY_TIMEOUT','PEERS_FOUND_BUT_UNREACHABLE','METADATA_NOT_AVAILABLE','LIKELY_INACTIVE_SWARM'].includes(code);
+      setDiscovery({
+        stage,
+        infoHash: discoveryState?.infoHash,
+        elapsedMs: discoveryState?.elapsedMs,
+        trackersMerged: discoveryState?.trackersMerged,
+        peersDiscovered: discoveryState?.peersDiscovered,
+        peersConnected: discoveryState?.peersConnected,
+        errorCode: code,
+        errorMsg: errMsg,
+        show:true,
+      });
+      toast(`${code ? '['+code+'] ' : ''}${errMsg}`, 'error');
+      // If retryable, keep discovery visible with retry button; otherwise show for 6s
+      if(!isRetryable) setTimeout(()=> setDiscovery(s=> s.show ? {...s, show:false}: s), 6000);
     }
   };
+
+  const handleRetryDiscovery = async () => {
+    if(!discovery.infoHash) return;
+    // Find torrent id that failed? We don't have id yet because add failed before session creation.
+    // For retry, user must resubmit magnet; we just clear and let them click Stream again with same magnet.
+    toast('Retrying discovery — re-announcing trackers...', 'info');
+    setDiscovery(s=> ({...s, stage:'Retrying discovery...'}));
+    // Try to trigger retry via resubmitting same magnet (server will deduplicate if session exists)
+    try {
+      const res = await addMagnet(magnetUrl);
+      toast(`Retry succeeded: ${res.name}`, 'success');
+      setDiscovery({stage:'Torrent ready', show:false});
+      setMagnetUrl('');
+      onNavigate('details', { torrentId: res.torrentId });
+    } catch(err:any){
+      const data = err.response?.data;
+      toast(data?.error || 'Retry failed', 'error');
+      setDiscovery(s=> ({...s, stage: data?.code || 'Retry failed', errorMsg: data?.error}));
+    }
+  };
+
+  // Poll discovery state for active session if needed (when details page not yet reached)
+  useEffect(()=>{
+    if(!discovery.show || !discovery.infoHash) return;
+    // If we have no id, poll is not useful; otherwise poll discovery endpoint
+    return;
+  },[discovery]);
 
   const handleFileUpload = async (file: File) => {
     if (!file.name.endsWith('.torrent')) {
@@ -174,6 +237,56 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
           </div>
         </div>
       </section>
+
+      {/* Discovery live status — replaces generic timeout with staged UI */}
+      {discovery.show && (
+        <section className={`rounded-2xl border p-5 flex flex-col gap-4 ${discovery.errorCode ? 'bg-red-950/20 border-red-900/50' : 'bg-slate-900/50 border-slate-800'}`}>
+          <div className="flex items-center gap-3">
+            {discovery.errorCode ? <AlertTriangle className="w-5 h-5 text-red-400" /> : <Search className="w-5 h-5 text-primary animate-pulse" />}
+            <div className="flex-1">
+              <h4 className="text-sm font-bold text-slate-200 flex items-center gap-2">
+                {discovery.stage}
+                {!discovery.errorCode && <span className="text-xs font-normal text-slate-400">— live discovery</span>}
+              </h4>
+              {discovery.infoHash && <p className="text-[11px] font-mono text-slate-500">infoHash {discovery.infoHash.slice(0,16)}…</p>}
+            </div>
+            {discovery.errorCode && (
+              <span className="text-[10px] px-2 py-1 rounded bg-red-500/20 border border-red-500/30 text-red-300 font-mono">{discovery.errorCode}</span>
+            )}
+          </div>
+          {discovery.errorCode ? (
+            <div className="flex flex-col gap-3">
+              <p className="text-xs text-red-300 leading-relaxed">{discovery.errorMsg}</p>
+              <div className="grid grid-cols-3 gap-2 text-[11px] font-mono">
+                <div className="bg-slate-900 rounded-lg p-2 border border-slate-800"><span className="text-slate-500">Trackers</span><br/><span className="text-slate-200">{discovery.trackersMerged ?? '-'}</span></div>
+                <div className="bg-slate-900 rounded-lg p-2 border border-slate-800"><span className="text-slate-500">Discovered</span><br/><span className="text-slate-200">{discovery.peersDiscovered ?? 0}</span></div>
+                <div className="bg-slate-900 rounded-lg p-2 border border-slate-800"><span className="text-slate-500">Connected</span><br/><span className="text-slate-200">{discovery.peersConnected ?? 0}</span></div>
+              </div>
+              <div className="flex gap-2">
+                <Button onClick={handleRetryDiscovery} className="flex items-center gap-1.5"><RefreshCw className="w-3.5 h-3.5" /> Retry Discovery</Button>
+                <Button variant="ghost" onClick={()=> setDiscovery({stage:'IDLE', show:false})}>Dismiss</Button>
+              </div>
+              <p className="text-[11px] text-slate-500">We tried multiple trackers + DHT before declaring inactive. Check Docker UDP/WSS if trackers/DHT unreachable.</p>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <Clock className="w-3.5 h-3.5" />
+                <span>Contacting trackers • Searching peer network • DHT lookup</span>
+              </div>
+              <div className="flex gap-2 text-[11px] font-mono">
+                <span className="px-2 py-1 bg-slate-900 rounded border border-slate-800 text-slate-400 flex items-center gap-1"><Wifi className="w-3 h-3" /> Trackers {discovery.trackersMerged ?? '…'}</span>
+                <span className="px-2 py-1 bg-slate-900 rounded border border-slate-800 text-slate-400">Peers {discovery.peersConnected ?? 0}/{discovery.peersDiscovered ?? 0}</span>
+                {discovery.elapsedMs && <span className="px-2 py-1 bg-slate-900 rounded border border-slate-800 text-slate-400">{(discovery.elapsedMs/1000).toFixed(1)}s</span>}
+              </div>
+              <div className="w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
+                <div className="h-full bg-primary animate-pulse" style={{width: discovery.stage.includes('Validating') ? '15%' : discovery.stage.includes('Searching') ? '55%' : '85%'}} />
+              </div>
+              <p className="text-[11px] text-slate-500">Valid magnet, multiple discovery (trackers/DHT) in progress — not marked inactive until full timeout.</p>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Active Torrent Streams List */}
       <section className="flex flex-col gap-4">

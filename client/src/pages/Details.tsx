@@ -1,19 +1,22 @@
-import React from 'react';
-import { useTorrentDetails } from '../hooks/useTorrents';
+import React, { useState } from 'react';
+import { useTorrentDetails, useDiscoveryState } from '../hooks/useTorrents';
 import { useSocket } from '../context/SocketContext';
 import { Button } from '../components/UI/Button';
 import { Progress } from '../components/UI/Progress';
-import { ChevronLeft, FileVideo, FileAudio, ArrowRight, Loader } from 'lucide-react';
+import { apiService } from '../services/api';
+import { ChevronLeft, FileVideo, FileAudio, ArrowRight, Loader, Search, Wifi, Clock, AlertTriangle, RefreshCw } from 'lucide-react';
 
 interface DetailsProps {
   torrentId: string;
   onBack: () => void;
-  onNavigate: (view: 'player', params: { torrentId: string; fileId: string; fileName: string; isTranscoding: boolean; duration?: number }) => void;
+  onNavigate: (view: 'player', params: { torrentId: string; fileId: string; fileName: string; isTranscoding: boolean; initialMode: 'direct' | 'remux' | 'transcode'; duration?: number; traceId: string; playbackActionAt: number }) => void;
 }
 
 export const Details: React.FC<DetailsProps> = ({ torrentId, onBack, onNavigate }) => {
   const { data: detailsData, isLoading, isError } = useTorrentDetails(torrentId);
   const { stats } = useSocket();
+  const { data: discovery, refetch: refetchDiscovery } = useDiscoveryState(torrentId, !detailsData?.isReady);
+  const [isRetrying, setIsRetrying] = useState(false);
 
   // Find the live stats for this torrent from websocket
   const liveDetails = stats?.sessions?.find((s) => s.id === torrentId) || detailsData;
@@ -109,9 +112,48 @@ export const Details: React.FC<DetailsProps> = ({ torrentId, onBack, onNavigate 
         <h3 className="text-lg font-bold text-slate-100">Browse Files</h3>
 
         {!isReady ? (
-          <div className="glass p-8 rounded-2xl border border-slate-800/80 text-center flex flex-col items-center gap-3">
-            <Loader className="w-6 h-6 text-primary animate-spin" />
-            <p className="text-slate-400 text-sm">Resolving torrent peers and files list...</p>
+          <div className="glass p-6 rounded-2xl border border-slate-800/80 flex flex-col gap-4">
+            <div className="flex items-center gap-3">
+              <Loader className="w-6 h-6 text-primary animate-spin" />
+              <div>
+                <p className="text-slate-200 text-sm font-semibold flex items-center gap-2"><Search className="w-4 h-4 text-primary" /> {discovery?.stage || 'Searching for torrent metadata...'}</p>
+                <p className="text-slate-500 text-xs">
+                  {discovery?.infoHash ? `infoHash ${discovery.infoHash.slice(0,16)}… • ` : ''}
+                  {discovery?.elapsedMs ? `${(discovery.elapsedMs/1000).toFixed(1)}s elapsed` : 'Contacting trackers • DHT lookup'} • peers {discovery?.peersConnected ?? liveDetails.numPeers ?? 0}/{discovery?.peersDiscovered ?? 0}
+                </p>
+              </div>
+            </div>
+            {discovery && (
+              <div className="grid grid-cols-3 gap-2 text-[11px] font-mono">
+                <div className="bg-slate-900 rounded-lg p-2 border border-slate-800"><span className="text-slate-500">Trackers</span><br/><span className="text-slate-200 flex items-center gap-1"><Wifi className="w-3 h-3 text-emerald-400" />{discovery.trackersMerged ?? '-'}</span></div>
+                <div className="bg-slate-900 rounded-lg p-2 border border-slate-800"><span className="text-slate-500">Discovered</span><br/><span className="text-slate-200">{discovery.peersDiscovered ?? 0}</span></div>
+                <div className="bg-slate-900 rounded-lg p-2 border border-slate-800"><span className="text-slate-500">Connected</span><br/><span className="text-slate-200">{discovery.peersConnected ?? 0}</span></div>
+              </div>
+            )}
+            <div className="flex items-center gap-2">
+              <Button
+                variant="ghost"
+                disabled={isRetrying}
+                onClick={async ()=>{
+                  setIsRetrying(true);
+                  try { await apiService.retryDiscovery(torrentId); await refetchDiscovery(); } catch{} finally { setIsRetrying(false); }
+                }}
+                className="text-xs flex items-center gap-1"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRetrying?'animate-spin':''}`} /> Retry Discovery
+              </Button>
+              <span className="text-[11px] text-slate-500 flex items-center gap-1"><Clock className="w-3 h-3" /> Stage: {discovery?.stage || 'DISCOVERING_PEERS'}</span>
+            </div>
+            {discovery?.lastError && (
+              <div className="bg-red-950/20 border border-red-900/50 rounded-lg p-3 flex gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-xs font-bold text-red-300">{discovery.stage}</p>
+                  <p className="text-xs text-red-400">{discovery.lastError}</p>
+                  <p className="text-[11px] text-slate-500 mt-1">Multiple trackers + DHT tried. If Docker, ensure UDP/WSS outbound allowed.</p>
+                </div>
+              </div>
+            )}
           </div>
         ) : liveDetails.files.length === 0 ? (
           <div className="glass p-8 rounded-2xl border border-slate-800/80 text-center">
@@ -123,53 +165,60 @@ export const Details: React.FC<DetailsProps> = ({ torrentId, onBack, onNavigate 
               const isVideo = file.mimeType.startsWith('video/');
               const isAudio = file.mimeType.startsWith('audio/');
               const isStreamable = isVideo || isAudio;
-
-              // We transcode if not natively playable
-              const requiresTranscode = isVideo && !file.isPlayable;
-
+              const mode = (file as any).playbackMode || (isVideo && !file.isPlayable ? 'transcode' : isVideo && (file as any).container && !['mp4','webm'].includes((file as any).container) ? 'remux' : 'direct');
+              const isFully = (file as any).availability === 'fully_available' || liveDetails.progress===100;
+              const dur = (file as any).duration;
+              const formatDur = (s:number)=> {
+                if(!s) return '';
+                const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=Math.floor(s%60);
+                return h>0? `${h}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`: `${m}:${String(sec).padStart(2,'0')}`;
+              };
               return (
                 <div
                   key={file.id}
-                  className={`glass p-4 rounded-xl border border-slate-800/50 flex items-center justify-between gap-4 transition-all duration-200 ${
-                    isStreamable ? 'hover:border-slate-700/50 bg-slate-900/10' : 'bg-slate-900/5 opacity-60'
+                  className={`glass p-4 rounded-xl border flex items-center justify-between gap-4 transition-all duration-200 ${
+                    isStreamable ? 'border-slate-800/50 hover:border-slate-700/50 bg-slate-900/10' : 'bg-slate-900/5 opacity-60 border-slate-800/20'
                   }`}
                 >
                   <div className="flex items-center gap-3 overflow-hidden">
                     <div className="p-2.5 bg-slate-900 rounded-lg text-slate-400 shrink-0">
                       {isAudio ? <FileAudio className="w-5 h-5" /> : <FileVideo className="w-5 h-5" />}
                     </div>
-                    <div className="flex flex-col gap-0.5 overflow-hidden">
+                    <div className="flex flex-col gap-1 overflow-hidden">
                       <span className="text-slate-200 text-sm font-semibold truncate" title={file.name}>
                         {file.name}
                       </span>
-                      <span className="text-xs text-slate-400 font-sans">
-                        Size: {formatBytes(file.size)} • Type: {file.mimeType.split('/')[1]?.toUpperCase() || 'File'}
+                      <span className="text-xs text-slate-400 font-sans flex flex-wrap gap-2 items-center">
+                        <span>Size: {formatBytes(file.size)}</span>
+                        <span>• {(file as any).container?.toUpperCase() || file.mimeType.split('/')[1]?.toUpperCase() || 'File'}</span>
+                        {(file as any).width && <span>• {(file as any).width}x{(file as any).height} {(file as any).videoCodec||''}</span>}
+                        {dur ? <span className="text-emerald-400 font-mono">• {formatDur(dur)} Full Timeline</span> : <span className="text-amber-400">• Resolving timeline…</span>}
+                        {dur && isFully && <span className="px-1.5 py-0.5 rounded bg-blue-500/10 border border-blue-500/20 text-blue-400 text-[10px] font-bold uppercase">Fully Cached</span>}
                       </span>
                     </div>
                   </div>
 
                   {isStreamable ? (
-                    <div className="flex items-center gap-3 shrink-0">
-                      {requiresTranscode ? (
-                        <span className="hidden sm:inline-block px-2.5 py-1 rounded bg-amber-500/10 border border-amber-500/20 text-amber-500 text-[10px] font-bold uppercase">
-                          Transcoding Required
-                        </span>
-                      ) : (
-                        <span className="hidden sm:inline-block px-2.5 py-1 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[10px] font-bold uppercase">
-                          Play Direct
-                        </span>
-                      )}
-                      
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className={`hidden lg:inline-block px-2.5 py-1 rounded border text-[10px] font-bold uppercase ${mode==='direct'?'bg-emerald-500/10 border-emerald-500/20 text-emerald-400':mode==='remux'?'bg-amber-500/10 border-amber-500/20 text-amber-400':'bg-red-500/10 border-red-500/20 text-red-400'}`}>{mode}</span>
+                      {isFully && <span className="hidden sm:inline-block px-2 py-1 rounded bg-blue-500/10 border border-blue-500/20 text-blue-400 text-[10px] font-bold uppercase">Instant Seek</span>}
                       <Button
-                        onClick={() =>
+                        onClick={() => {
+                          const playbackActionAt = Date.now();
+                          const traceId = globalThis.crypto?.randomUUID?.() || `play-${playbackActionAt}-${Math.random().toString(16).slice(2)}`;
+                          apiService.reportPlaybackEvent(torrentId, file.id, traceId, 'T0_USER_ACTION', playbackActionAt, { userActionAt: playbackActionAt }).catch(()=>{});
+                          const initialMode = (mode === 'remux' ? 'remux' : mode === 'transcode' ? 'transcode' : 'direct') as 'direct' | 'remux' | 'transcode';
                           onNavigate('player', {
                             torrentId,
                             fileId: file.id,
                             fileName: file.name,
-                            isTranscoding: requiresTranscode,
-                            duration: file.duration,
+                            isTranscoding: mode==='transcode',
+                            initialMode,
+                            duration: (file as any).duration,
+                            traceId,
+                            playbackActionAt,
                           })
-                        }
+                        }}
                         className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-slate-900 border border-slate-700/50 text-slate-200 hover:bg-primary hover:text-white hover:border-transparent transition-all"
                       >
                         <span>Stream</span> <ArrowRight className="w-3.5 h-3.5" />

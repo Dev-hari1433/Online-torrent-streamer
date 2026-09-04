@@ -1,6 +1,10 @@
-# Torrent Streaming Platform
+# LUMORA — Cinematic Stream
 
-A production-ready, high-performance web application to stream video and audio directly from torrent files or magnet links. The platform features an immersive Netflix-style dark user interface, on-the-fly video transcoding via FFmpeg, sequential piece downloading for minimal buffering, real-time statistics dashboard (speeds, peers, ETA), subtitle track extraction, and automated cache management.
+![Lumora](client/public/logo.svg)
+
+A premium, high-performance OTT streaming platform built on BitTorrent + FFmpeg. **LUMORA** streams magnet links and .torrent files with a Netflix-grade player, luminous design, and intelligent streaming core. Features direct range streaming, fast remux (`-c copy`), controlled transcoding, adaptive piece scheduling, fully-cached optimization, HDR-aware metadata, and real-time swarm analytics.
+
+> **Brand:** LUMORA — from *LUMEN* (light) + *AURA* (atmosphere). The aura of cinema light — fast as light, calm as cinema. Premium, short, global, memorable. Domain: `lumora.stream` / `lumora.tv` / `getlumora.com`.
 
 ---
 
@@ -88,6 +92,18 @@ MAX_TORRENT_SIZE_MB=50
 CACHE_DIR=./cache
 FFMPEG_PATH=ffmpeg
 FFPROBE_PATH=ffprobe
+METADATA_TIMEOUT_MS=45000
+# 0 = let the OS choose an available native TCP/UDP port. Set a fixed,
+# router-forwarded value such as 6881 when required by your network.
+TORRENT_PORT=0
+DHT_PORT=0
+TORRENT_MAX_CONNECTIONS=100
+TORRENT_PEX=true
+TORRENT_UPNP=true
+TORRENT_NATPMP=true
+# Optional comma-separated override. When omitted, Lumora injects its built-in
+# HTTP/HTTPS/UDP tier-1 fallback tracker set into every public torrent.
+# TORRENT_TRACKERS=udp://tracker.opentrackr.org:1337/announce,http://tracker.opentrackr.org:1337/announce
 ```
 
 ---
@@ -149,7 +165,7 @@ To test streaming and transcoding functionality:
 1. Load the Home page at `http://localhost:5173`.
 2. Paste the following open-source magnet link to test:
    * **Sintel (1080p MP4 - Direct Play compatible)**:
-     `magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d56ee9fcf8&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker.coppersurfer.tk%3A6969%2Fannounce`
+     `magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Ftracker.openbittorrent.com%3A80&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce`
    * **Big Buck Bunny (1080p MKV - Transcoding required)**:
      `magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Big+Buck+Bunny&tr=udp%3A%2F%2Fexplodie.org%3A6969%2Fannounce`
 3. Click "Stream". Once metadata is resolved, click "Stream" next to the media file to play in the player dashboard.

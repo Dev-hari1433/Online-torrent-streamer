@@ -36,6 +36,21 @@ const configSchema = z.object({
   CACHE_DIR: z.string().default('./cache'),
   FFMPEG_PATH: z.string().default(defaultFfmpegPath),
   FFPROBE_PATH: z.string().default(defaultFfprobePath),
+  TORRENT_TRACKERS: z.string().optional(),
+  // 0 asks the OS for an available port. Operators that have forwarded a
+  // fixed router port can set both values explicitly (for example 6881).
+  TORRENT_PORT: z.coerce.number().int().min(0).max(65535).default(0),
+  DHT_PORT: z.coerce.number().int().min(0).max(65535).default(0),
+  TORRENT_MAX_CONNECTIONS: z.coerce.number().int().positive().default(100),
+  TORRENT_PEX: z.enum(['0', '1', 'false', 'true']).default('true').transform((value) => value === '1' || value === 'true'),
+  TORRENT_UPNP: z.enum(['0', '1', 'false', 'true']).default('true').transform((value) => value === '1' || value === 'true'),
+  TORRENT_NATPMP: z.enum(['0', '1', 'false', 'true']).default('true').transform((value) => value === '1' || value === 'true'),
+  METADATA_TIMEOUT_MS: z.coerce.number().positive().default(45000),
+  METADATA_DISCOVERY_STAGES: z.string().optional(), // json or csv for stages
+  STREAM_CHUNK_SIZE_MB: z.coerce.number().positive().default(8),
+  STREAMING_UPLOAD_LIMIT_KBPS: z.coerce.number().nonnegative().default(256),
+  PLAYBACK_BACKGROUND_PAUSE_SECONDS: z.coerce.number().positive().default(30),
+  PLAYBACK_BACKGROUND_RESUME_SECONDS: z.coerce.number().positive().default(60),
 });
 
 const parsed = configSchema.safeParse(process.env);

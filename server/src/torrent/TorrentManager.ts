@@ -6,11 +6,16 @@ import { config } from '../config';
 import { CacheManager } from './CacheManager';
 import { TorrentSession } from './TorrentSession';
 import { TorrentSessionState } from './types';
+import { parseMagnet } from './MagnetHelper';
 
 export class TorrentManager {
   private static instance: TorrentManager | null = null;
   private client: Instance | null = null;
+  private clientInitPromise: Promise<Instance> | null = null;
   private sessions: Map<string, TorrentSession> = new Map();
+  private activeStreamingSessions = new Set<string>();
+  private dhtStartedAt = 0;
+  private dhtReadyAt = 0;
 
   private constructor() {
     CacheManager.ensureCacheDir();
@@ -27,47 +32,212 @@ export class TorrentManager {
   }
 
   /**
-   * Adds a torrent session from magnet URL or torrent file buffer.
+   * Starts the process-wide WebTorrent/DHT runtime before the first user
+   * request. All torrents reuse this one routing table and connection pool.
    */
-  public async addTorrent(input: string | Buffer): Promise<TorrentSessionState> {
-    if (!this.client) {
+  public async warmup(): Promise<void> {
+    await this.ensureClient();
+  }
+
+  private async ensureClient(): Promise<Instance> {
+    if (this.client) return this.client;
+    if (this.clientInitPromise) return this.clientInitPromise;
+
+    this.clientInitPromise = (async () => {
       const webtorrentModule = await (eval('import("webtorrent")') as Promise<any>);
       const WebTorrent = webtorrentModule.default;
-      const clientInstance = new WebTorrent();
-
-      // Setup global error listener to prevent uncaught process crashes
-      clientInstance.on('error', (err: any) => {
-        console.error('Global WebTorrent client error:', err);
-      });
+      const dhtDisabled = process.env.DISABLE_DHT === '1';
+      const clientOpts: any = {
+        dht: dhtDisabled ? false : {
+          // Explicit bootstrap keeps this behavior stable across dependency
+          // upgrades and warms one shared routing table for every session.
+          bootstrap: [
+            'router.bittorrent.com:6881',
+            'router.utorrent.com:6881',
+            'dht.transmissionbt.com:6881',
+          ],
+        },
+        tracker: { wrtc: false },
+        // This is the Node WebTorrent client. It owns native TCP/UDP sockets;
+        // the browser only ever receives HTTP byte ranges from Express.
+        torrentPort: config.TORRENT_PORT,
+        dhtPort: config.DHT_PORT,
+        maxConns: config.TORRENT_MAX_CONNECTIONS,
+        utPex: config.TORRENT_PEX,
+        natUpnp: config.TORRENT_UPNP,
+        natPmp: config.TORRENT_NATPMP,
+        lsd: false,
+      };
+      this.dhtStartedAt = Date.now();
+      const clientInstance = new WebTorrent(clientOpts) as Instance;
       this.client = clientInstance;
+      console.log(`[CLIENT_INIT] runtime=node nativeTcpUdp=true persistent=true dht=${!dhtDisabled} tracker=true pex=${config.TORRENT_PEX} upnp=${config.TORRENT_UPNP} natPmp=${config.TORRENT_NATPMP} requestedTcpPort=${config.TORRENT_PORT || 'dynamic'} requestedDhtPort=${config.DHT_PORT || 'dynamic'} maxConns=${config.TORRENT_MAX_CONNECTIONS} lsd=false`);
+      console.log(`[DISCOVERY_STAGE] T_dht_init=0ms bootstrap=${dhtDisabled ? 0 : clientOpts.dht.bootstrap.length}`);
+
+      (clientInstance as any).on('listening', () => {
+        let dhtUdpPort: number | string = 'disabled';
+        try {
+          dhtUdpPort = (clientInstance as any).dht?.address?.()?.port ?? 'pending';
+        } catch {
+          dhtUdpPort = 'unknown';
+        }
+        console.log(`[TORRENT_LISTENING] runtime=node tcpPort=${(clientInstance as any).torrentPort || 'unknown'} dhtUdpPort=${dhtUdpPort} pex=${config.TORRENT_PEX} upnp=${config.TORRENT_UPNP} natPmp=${config.TORRENT_NATPMP}`);
+      });
+
+      try {
+        const dht: any = (clientInstance as any).dht;
+        if (dht) {
+          dht.on('ready', () => {
+            this.dhtReadyAt = Date.now();
+            let address = 'unknown';
+            let routingNodes: number | string = 'unknown';
+            try {
+              const bound = dht.address?.();
+              address = bound ? `${bound.address || '0.0.0.0'}:${bound.port}` : 'pending';
+              routingNodes = typeof dht.toArray === 'function' ? dht.toArray().length : 'unknown';
+            } catch {}
+            console.log(`[DHT_READY] persistent=true elapsedMs=${this.dhtReadyAt - this.dhtStartedAt} udp=${address} routingNodes=${routingNodes}`);
+          });
+          dht.on('error', (error: any) => console.warn(`[DHT_ERROR] ${error?.message || error}`));
+        } else {
+          console.log('[DHT_DISABLED] DHT not available in this runtime');
+        }
+      } catch {}
+
+      clientInstance.on('error', (error: any) => {
+        console.error('[Global WebTorrent client error]', error?.message || error);
+      });
+      (clientInstance as any).on('warning', (error: any) => console.warn('[Global WebTorrent warning]', error?.message || error));
+      return clientInstance;
+    })();
+
+    try {
+      return await this.clientInitPromise;
+    } catch (error) {
+      this.client = null;
+      throw error;
+    } finally {
+      this.clientInitPromise = null;
     }
+  }
+
+  public getDiscoveryRuntime(): { persistent: boolean; dhtStartedAt: number; dhtReadyAt: number; dhtReady: boolean } {
+    return {
+      persistent: true,
+      dhtStartedAt: this.dhtStartedAt,
+      dhtReadyAt: this.dhtReadyAt,
+      dhtReady: this.dhtReadyAt > 0,
+    };
+  }
+
+  private setStreamingActive(sessionId: string, active: boolean): void {
+    const wasActive = this.activeStreamingSessions.has(sessionId);
+    if (wasActive === active) return;
+    if (active) this.activeStreamingSessions.add(sessionId);
+    else this.activeStreamingSessions.delete(sessionId);
+    const limitBytesPerSecond = this.activeStreamingSessions.size > 0
+      ? Math.floor(config.STREAMING_UPLOAD_LIMIT_KBPS * 1024)
+      : -1;
+    const client: any = this.client;
+    if (client?.throttleUpload) client.throttleUpload(limitBytesPerSecond);
+    console.log(`[UPLOAD_THROTTLE] activeStreams=${this.activeStreamingSessions.size} limit=${limitBytesPerSecond < 0 ? 'unlimited' : `${config.STREAMING_UPLOAD_LIMIT_KBPS}KB/s`}`);
+  }
+
+  /**
+   * Adds a torrent session from magnet URL or torrent file buffer.
+   */
+  public async addTorrent(input: string | Buffer, options: { deselect?: boolean } = { deselect: true }): Promise<TorrentSessionState> {
+    const client = await this.ensureClient();
 
     // Generate a session ID
     const sessionId = uuidv4();
-    const session = new TorrentSession(sessionId, input, this.client!);
+    const sessionOpts = {
+      deselect: true,
+      ...options,
+      onStreamingStateChange: (active: boolean) => this.setStreamingActive(sessionId, active),
+    };
+    const session = new TorrentSession(sessionId, input, client, sessionOpts);
 
     try {
-      // Check if we already have this torrent infoHash running to avoid duplicates
-      if (typeof input === 'string' && input.startsWith('magnet:')) {
-        // Extract infohash from magnet if possible
-        const match = input.match(/btih:([a-fA-F0-9]{40})/i);
-        if (match) {
-          const infoHash = match[1].toLowerCase();
+      const isMagnetInput = typeof input === 'string' && input.trim().toLowerCase().startsWith('magnet:');
+      // Check if we already have this torrent infoHash running to avoid duplicates (hex + base32)
+      if (isMagnetInput) {
+        const parsed = parseMagnet(input as string);
+        if (parsed.isValid) {
+          const infoHash = parsed.infoHash.toLowerCase();
           const existing = Array.from(this.sessions.values()).find(
-            (s) => s.getStats().infoHash.toLowerCase() === infoHash
+            (s) => {
+              const ih = s.getStats().infoHash?.toLowerCase() || (s as any).discoveryState?.infoHash?.toLowerCase() || '';
+              return ih === infoHash;
+            }
           );
           if (existing) {
-            console.log(`Returning existing session for infoHash ${infoHash}`);
+            console.log(`[DEDUP] Returning existing session for infoHash ${infoHash}`);
             return existing.getStats();
           }
+        } else {
+          console.log(`[MAGNET_VALIDATION] will be handled by TorrentSession: ${parsed.errorMessage}`);
         }
       }
 
-      await session.initialize();
-      this.sessions.set(sessionId, session);
-      return session.getStats();
+      // P0: Separate flows — .torrent has metadata, magnet needs discovery
+      const isMagnetForInit = isMagnetInput;
+      if (isMagnetForInit) {
+        // Magnet: return quickly with pending state, discovery continues in background
+        // Validate again (already checked, but ensure)
+        const parsedCheck = parseMagnet(input as string);
+        if (!parsedCheck.isValid) {
+          const err: any = new Error(parsedCheck.errorMessage || 'Invalid magnet');
+          err.code = parsedCheck.errorCode || 'INVALID_MAGNET';
+          err.status = 400;
+          throw err;
+        }
+        this.sessions.set(sessionId, session);
+        CacheManager.trackSession(sessionId);
+        // Background initialize — don't block HTTP response
+        session.initialize().then(() => {
+          console.log(`[MAGNET_BG_SUCCESS] id=${sessionId} infoHash=${parsedCheck.infoHash}`);
+        }).catch(async (err: any) => {
+          console.error(`[MAGNET_BG_FAILED] id=${sessionId} code=${err?.code} msg=${err?.message}`);
+          // Keep session for diagnostics for 30s, then clean up if still not ready
+          const code = err?.code;
+          if (['INVALID_MAGNET'].includes(code)) {
+            await session.destroy();
+            this.sessions.delete(sessionId);
+            CacheManager.removeSessionTracking(sessionId);
+          } else {
+            // For discovery timeouts, keep session for retry/diagnostics; don't auto-delete immediately
+            // Mark discoveryState for client to show retry
+            try { (session as any).discoveryState.lastError = err?.message; } catch {}
+          }
+        });
+        // Return pending state immediately (client will poll discovery)
+        console.log(`[MAGNET_ACCEPTED_FAST] id=${sessionId} infoHash=${parsedCheck.infoHash} returning pending`);
+        return {
+          id: sessionId,
+          name: `Resolving magnet ${parsedCheck.infoHash.slice(0,8)}...`,
+          infoHash: parsedCheck.infoHash,
+          size: 0,
+          progress: 0,
+          downloadSpeed: 0,
+          uploadSpeed: 0,
+          numPeers: 0,
+          downloaded: 0,
+          uploaded: 0,
+          files: [],
+          createdAt: new Date(),
+          lastAccessed: new Date(),
+          isReady: false,
+        } as TorrentSessionState;
+      } else {
+        // .torrent buffer: metadata immediate, await
+        await session.initialize();
+        this.sessions.set(sessionId, session);
+        CacheManager.trackSession(sessionId);
+        return session.getStats();
+      }
     } catch (err) {
-      await session.destroy();
+      try { await session.destroy(); } catch {}
       throw err;
     }
   }
@@ -83,6 +253,23 @@ export class TorrentManager {
     return session;
   }
 
+  public getSessionDiscovery(id: string): any {
+    const s = this.sessions.get(id) as any;
+    if(!s) return null;
+    return s.discoveryState || null;
+  }
+
+  /**
+   * Retry discovery without full restart where possible — preserves input, re-announces.
+   */
+  public async retryDiscovery(id: string): Promise<{ok:boolean, infoHash?:string, stage?:string, tracker?:boolean, dht?:boolean}> {
+    const session = this.sessions.get(id);
+    if(!session) return {ok:false};
+    console.log(`[RETRY_DISCOVERY_REQUESTED] id=${id} infoHash=${session.discoveryState.infoHash}`);
+    const result = session.retryDiscovery();
+    return { ...result, infoHash: session.discoveryState.infoHash };
+  }
+
   /**
    * Removes a torrent session by ID and deletes its cache folder.
    */
@@ -92,6 +279,7 @@ export class TorrentManager {
 
     await session.destroy();
     this.sessions.delete(id);
+    CacheManager.removeSessionTracking(id);
     console.log(`Successfully removed torrent session ${id}`);
     return true;
   }
@@ -166,7 +354,7 @@ export class TorrentManager {
       console.error('[Cleanup] Error during orphan files sweep:', err);
     }
 
-    const currentSize = await CacheManager.getCacheSize();
+    const currentSize = await CacheManager.getCacheSizeCached();
     console.log(`[Cleanup] Completed. Current cache size: ${(currentSize / (1024 * 1024 * 1024)).toFixed(2)} GB`);
   }
 
@@ -176,11 +364,13 @@ export class TorrentManager {
     for (const id of sessionIds) {
       await this.removeTorrent(id);
     }
+    this.activeStreamingSessions.clear();
     if (!this.client) {
       return;
     }
     return new Promise((resolve) => {
       this.client!.destroy(() => {
+        this.client = null;
         resolve();
       });
     });

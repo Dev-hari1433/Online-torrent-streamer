@@ -13,7 +13,10 @@ interface ViewParams {
   fileId?: string;
   fileName?: string;
   isTranscoding?: boolean;
+  initialMode?: 'direct' | 'remux' | 'transcode';
   duration?: number;
+  traceId?: string;
+  playbackActionAt?: number;
 }
 
 const App: React.FC = () => {
@@ -49,7 +52,10 @@ const App: React.FC = () => {
             fileId={viewParams.fileId || ''}
             fileName={viewParams.fileName || ''}
             isTranscoding={!!viewParams.isTranscoding}
+            initialMode={viewParams.initialMode}
             duration={viewParams.duration}
+            traceId={viewParams.traceId}
+            playbackActionAt={viewParams.playbackActionAt}
             onBack={() => handleNavigate('details', { torrentId: viewParams.torrentId })}
           />
         );

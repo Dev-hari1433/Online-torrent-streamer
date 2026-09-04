@@ -1,3 +1,7 @@
+export type PlaybackState = 'METADATA_LOADING'|'METADATA_READY'|'PARTIALLY_AVAILABLE'|'FULLY_AVAILABLE'|'PLAYBACK_READY'|'PLAYING'|'BUFFERING'|'SEEKING'|'ERROR';
+export type Availability = 'fully_available'|'partial'|'unknown';
+export type PlaybackMode = 'direct'|'remux'|'transcode';
+
 export interface TorrentFileState {
   id: string;
   name: string;
@@ -6,6 +10,22 @@ export interface TorrentFileState {
   mimeType: string;
   isPlayable: boolean;
   duration?: number;
+  // Extended media metadata (populated asynchronously via MediaInspector)
+  container?: string;
+  videoCodec?: string;
+  audioCodec?: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  bitrate?: number;
+  audioChannels?: number;
+  hasVideo?: boolean;
+  hasAudio?: boolean;
+  // Playback orchestration
+  playbackMode?: PlaybackMode;
+  availability?: Availability;
+  isMetadataReady?: boolean;
+  probeReason?: string;
 }
 
 export interface TorrentSessionState {

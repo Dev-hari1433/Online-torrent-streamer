@@ -67,6 +67,56 @@ export const apiService = {
     return response.data;
   },
 
+  async getMediaInfo(id: string, fileId: string): Promise<any> {
+    const response = await httpClient.get(`/torrents/${id}/media-info`, { params: { fileId } });
+    return response.data;
+  },
+
+  async getPlaybackInfo(id: string, fileId: string, traceId?: string, userActionAt?: number): Promise<import('../types').PlaybackConfig> {
+    const response = await httpClient.get(`/torrents/${id}/playback/${fileId}`, { params: { traceId, userActionAt } });
+    return response.data;
+  },
+
+  async prioritize(
+    torrentId: string,
+    fileId: string,
+    timeSec: number,
+    role: 'startup'|'playback'|'seek'|'buffer'|'metadata' = 'seek',
+    context?: { traceId?: string; userActionAt?: number; telemetry?: Record<string, unknown> },
+  ): Promise<any> {
+    // Send a JSON object instead of `null`: express.json({ strict: true }) rejects
+    // a top-level JSON primitive before the request can reach the controller.
+    const res = await httpClient.post(`/torrents/${torrentId}/prioritize/${fileId}`, context || {}, { params: { time: timeSec, role, traceId: context?.traceId, userActionAt: context?.userActionAt } });
+    return res.data;
+  },
+
+  async reportPlaybackEvent(
+    torrentId: string,
+    fileId: string,
+    traceId: string,
+    event: string,
+    at: number = Date.now(),
+    data: Record<string, unknown> = {},
+  ): Promise<any> {
+    const res = await httpClient.post(`/torrents/${torrentId}/playback/${fileId}/trace`, { traceId, event, at, data });
+    return res.data;
+  },
+
+  async getDiscoveryState(id: string): Promise<any> {
+    const res = await httpClient.get(`/torrents/${id}/discovery`);
+    return res.data;
+  },
+
+  async retryDiscovery(id: string): Promise<any> {
+    const res = await httpClient.post(`/torrents/${id}/retry`);
+    return res.data;
+  },
+
+  async getNetworkDiagnostics(): Promise<any> {
+    const res = await httpClient.get(`/torrents/diagnostics/network`);
+    return res.data;
+  },
+
   /**
    * Discovers subtitle tracks for a specific torrent.
    */
@@ -83,17 +133,27 @@ export const apiService = {
   },
 
   /**
-   * Gets the video/audio stream URL.
+   * Gets the video/audio stream URL. Supports direct/remux/transcode hint + quality height + startTime.
    */
-  getStreamUrl(id: string, fileId: string, transcode: boolean = false, startTime: number = 0): string {
+  getStreamUrl(id: string, fileId: string, mode: 'direct' | 'remux' | 'transcode' | boolean = false, startTime: number = 0, targetHeight?: number, traceId?: string, userActionAt?: number): string {
     let url = `${API_BASE_URL}/torrents/${id}/stream/${fileId}`;
     const params: string[] = [];
-    if (transcode) params.push('transcode=true');
+    if (typeof mode === 'boolean') {
+      if (mode) params.push('transcode=true');
+    } else if (mode === 'remux') params.push('remux=true');
+    else if (mode === 'transcode') params.push('transcode=true');
     if (startTime > 0) params.push(`startTime=${startTime}`);
+    if (targetHeight && targetHeight>0) params.push(`height=${targetHeight}`);
+    if (traceId) params.push(`traceId=${encodeURIComponent(traceId)}`);
+    if (userActionAt) params.push(`userActionAt=${encodeURIComponent(String(userActionAt))}`);
     
     if (params.length > 0) {
       url += `?${params.join('&')}`;
     }
     return url;
+  },
+
+  getStreamUrlWithDecision(id: string, fileId: string, decision?: 'direct'|'remux'|'transcode', startTime:number=0, targetHeight?:number, traceId?:string, userActionAt?:number): string {
+    return this.getStreamUrl(id, fileId, decision as any, startTime, targetHeight, traceId, userActionAt);
   }
 };
