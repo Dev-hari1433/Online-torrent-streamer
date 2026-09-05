@@ -55,6 +55,7 @@ function createMockTorrent() {
   tracker.update = function () { tracker.updateCalls++; };
   torrent.discovery = {
     tracker,
+    dht: {},
     dhtAnnounceCalls: 0,
     _dhtAnnounce() { this.dhtAnnounceCalls++; },
   };
@@ -324,5 +325,27 @@ describe('Milestone 1: WebTorrent Piece Scheduler & Priority Coexistence', () =>
     assert.equal(health.unchoked, 0);
     assert.equal(health.ready, 0);
     assert.equal(health.status, 'WAITING_FOR_UNCHOKE');
+  });
+
+  it('never re-announces private torrents to DHT', async () => {
+    const torrent = createMockTorrent();
+    torrent.private = true;
+    const session = new TorrentSession('private-retry', 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567', createMockClient(torrent));
+    await session.initialize();
+    const result = session.retryDiscovery();
+    assert.equal(result.dht, false);
+    assert.equal(torrent.discovery.dhtAnnounceCalls, 0);
+  });
+
+  it('fully cached torrents do not report a peer-search failure', async () => {
+    const torrent = createMockTorrent();
+    torrent.done = true;
+    torrent.progress = 1;
+    torrent.downloaded = torrent.length;
+    torrent.wires = [];
+    const session = new TorrentSession('cached-status', 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567', createMockClient(torrent));
+    await session.initialize();
+    assert.equal(session.getPeerHealth().status, 'IDLE');
+    assert.equal(session.getPeerHealth().stalledForMs, 0);
   });
 });

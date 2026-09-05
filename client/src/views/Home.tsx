@@ -169,6 +169,7 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
 
   const getActivityLabel = (torrent: typeof liveTorrents[number]) => {
     if (!torrent.isReady) return 'Connecting to Swarm...';
+    if (torrent.progress >= 100) return 'Fully cached • ready to play / seed';
     switch (torrent.peerHealth?.status) {
       case 'SEARCHING_PEERS': return 'Searching for reachable peers...';
       case 'WAITING_FOR_UNCHOKE': return 'Peers connected • waiting for upload slot';

@@ -7,6 +7,7 @@ import { CacheManager } from './CacheManager';
 import { TorrentSession } from './TorrentSession';
 import { TorrentSessionState } from './types';
 import { parseMagnet } from './MagnetHelper';
+import { DhtRoutingCache } from './DhtRoutingCache';
 import { RedisStore } from '../infra/RedisStore';
 import { SupabaseRepository } from '../infra/SupabaseRepository';
 
@@ -19,6 +20,8 @@ export class TorrentManager {
   private activePeerWires = new Set<any>();
   private dhtStartedAt = 0;
   private dhtReadyAt = 0;
+  private dhtRecoveryTimer: NodeJS.Timeout | null = null;
+  private dhtRoutingCache = new DhtRoutingCache(path.join(config.CACHE_DIR, '.dht-nodes.json'));
 
   private constructor() {
     CacheManager.ensureCacheDir();
@@ -50,21 +53,40 @@ export class TorrentManager {
       const webtorrentModule = await (eval('import("webtorrent")') as Promise<any>);
       const WebTorrent = webtorrentModule.default;
       const dhtDisabled = process.env.DISABLE_DHT === '1';
+      // Keep multiple independently operated bootstrap routers. On some ISP/DNS
+      // paths the historical WebTorrent defaults resolve but never answer UDP,
+      // leaving the routing table empty and every magnet stuck at 0 peers.
+      // dht.libtorrent.org is first because it is also used by current
+      // libtorrent/Transmission clients and is reachable on a non-6881 port.
+      const defaultDhtBootstrap = [
+        'dht.libtorrent.org:25401',
+        'router.bt.ouinet.work:6881',
+        'router.bitcomet.com:6881',
+        'dht.aelitis.com:6881',
+        'dht.transmissionbt.com:6881',
+        'router.bittorrent.com:6881',
+        'router.utorrent.com:6881',
+      ];
+      const configuredDhtBootstrap = (process.env.DHT_BOOTSTRAP_NODES || '')
+        .split(',')
+        .map((node) => node.trim())
+        .filter(Boolean);
+      const dhtBootstrap = configuredDhtBootstrap.length > 0
+        ? configuredDhtBootstrap
+        : defaultDhtBootstrap;
+
       const clientOpts: any = {
         dht: dhtDisabled ? false : {
           // Explicit bootstrap keeps this behavior stable across dependency
           // upgrades and warms one shared routing table for every session.
-          bootstrap: [
-            'router.bittorrent.com:6881',
-            'router.utorrent.com:6881',
-            'dht.transmissionbt.com:6881',
-          ],
+          bootstrap: dhtBootstrap,
         },
         tracker: { wrtc: false },
         // This is the Node WebTorrent client. It owns native TCP/UDP sockets;
         // the browser only ever receives HTTP byte ranges from Express.
         torrentPort: config.TORRENT_PORT,
         dhtPort: config.DHT_PORT,
+        utp: config.TORRENT_UTP,
         maxConns: config.TORRENT_MAX_CONNECTIONS,
         utPex: config.TORRENT_PEX,
         natUpnp: config.TORRENT_UPNP,
@@ -76,7 +98,7 @@ export class TorrentManager {
       const clientInstance = new WebTorrent(clientOpts) as Instance;
       this.client = clientInstance;
       console.log(`[CLIENT_INIT] runtime=node nativeTcpUdp=true persistent=true dht=${!dhtDisabled} tracker=true pex=${config.TORRENT_PEX} protocolEncryption=${config.TORRENT_PROTOCOL_ENCRYPTION} upnp=${config.TORRENT_UPNP} natPmp=${config.TORRENT_NATPMP} requestedTcpPort=${config.TORRENT_PORT || 'dynamic'} requestedDhtPort=${config.DHT_PORT || 'dynamic'} perTorrentMaxConns=${config.TORRENT_MAX_CONNECTIONS} globalMaxConns=${config.TORRENT_GLOBAL_MAX_CONNECTIONS} blockSize=16384 pipeline=${config.TORRENT_PIPELINE_MIN_REQUESTS}-${config.TORRENT_PIPELINE_MAX_REQUESTS} lsd=false`);
-      console.log(`[DISCOVERY_STAGE] T_dht_init=0ms bootstrap=${dhtDisabled ? 0 : clientOpts.dht.bootstrap.length}`);
+      console.log(`[DISCOVERY_STAGE] T_dht_init=0ms bootstrap=${dhtDisabled ? 0 : clientOpts.dht.bootstrap.length} nodes=${dhtDisabled ? 'disabled' : dhtBootstrap.join(',')}`);
 
       (clientInstance as any).on('listening', () => {
         let dhtUdpPort: number | string = 'disabled';
@@ -91,6 +113,7 @@ export class TorrentManager {
       try {
         const dht: any = (clientInstance as any).dht;
         if (dht) {
+          console.log(`[DHT_CACHE_RESTORE] candidates=${this.dhtRoutingCache.restore(dht)}`);
           dht.on('ready', () => {
             this.dhtReadyAt = Date.now();
             let address = 'unknown';
@@ -98,11 +121,53 @@ export class TorrentManager {
             try {
               const bound = dht.address?.();
               address = bound ? `${bound.address || '0.0.0.0'}:${bound.port}` : 'pending';
-              routingNodes = typeof dht.toArray === 'function' ? dht.toArray().length : 'unknown';
+              routingNodes = typeof dht.nodes?.toArray === 'function'
+                ? dht.nodes.toArray().length
+                : typeof dht.toArray === 'function'
+                  ? dht.toArray().length
+                  : 'unknown';
             } catch {}
             console.log(`[DHT_READY] persistent=true elapsedMs=${this.dhtReadyAt - this.dhtStartedAt} udp=${address} routingNodes=${routingNodes}`);
           });
           dht.on('error', (error: any) => console.warn(`[DHT_ERROR] ${error?.message || error}`));
+          // The library emits ready even with an empty routing table and its
+          // default isolated-node retry can take 15 minutes. Recover promptly
+          // using the public lookup API, without replacing the shared client.
+          let lookupPending = false;
+          let wasEmpty = true;
+          let lastSavedAt = 0;
+          this.dhtRecoveryTimer = setInterval(() => {
+            if (dht.destroyed) return;
+            const count = dht.nodes?.count?.() || 0;
+            if (count > 0) {
+              if (Date.now() - lastSavedAt >= 60000) {
+                this.dhtRoutingCache.save(dht);
+                lastSavedAt = Date.now();
+              }
+              if (wasEmpty) {
+                console.log(`[DHT_ROUTING_READY] nodes=${count}`);
+                for (const session of this.sessions.values()) {
+                  if (!session.getStats().numPeers) session.retryDiscovery();
+                }
+              }
+              wasEmpty = false;
+              return;
+            }
+            wasEmpty = true;
+            if (lookupPending) return;
+            lookupPending = true;
+            console.warn('[DHT_REBOOTSTRAP] routingNodes=0 retrying bootstrap lookup');
+            try {
+              dht.lookup(dht.nodeId, (error: any) => {
+                lookupPending = false;
+                if (error) console.warn(`[DHT_LOOKUP_FAILED] ${error.message}`);
+              });
+            } catch (error: any) {
+              lookupPending = false;
+              console.warn(`[DHT_LOOKUP_FAILED] ${error.message}`);
+            }
+          }, 15000);
+          this.dhtRecoveryTimer.unref();
         } else {
           console.log('[DHT_DISABLED] DHT not available in this runtime');
         }
@@ -125,12 +190,17 @@ export class TorrentManager {
     }
   }
 
-  public getDiscoveryRuntime(): { persistent: boolean; dhtStartedAt: number; dhtReadyAt: number; dhtReady: boolean } {
+  public getDiscoveryRuntime() {
+    const client: any = this.client;
+    const routingNodes = client?.dht?.nodes?.count?.() ?? client?.dht?.nodes?.toArray?.().length ?? 0;
     return {
       persistent: true,
       dhtStartedAt: this.dhtStartedAt,
       dhtReadyAt: this.dhtReadyAt,
-      dhtReady: this.dhtReadyAt > 0,
+      dhtReady: routingNodes > 0,
+      routingNodes,
+      tcpPort: client?.torrentPort || 0,
+      utpEnabled: !!client?.utp,
     };
   }
 
@@ -413,6 +483,9 @@ export class TorrentManager {
   }
 
   public async shutdown(): Promise<void> {
+    this.dhtRoutingCache.save((this.client as any)?.dht);
+    if (this.dhtRecoveryTimer) clearInterval(this.dhtRecoveryTimer);
+    this.dhtRecoveryTimer = null;
     console.log('Shutting down WebTorrent client and sessions...');
     const sessionIds = Array.from(this.sessions.keys());
     for (const id of sessionIds) {

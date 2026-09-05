@@ -7,6 +7,7 @@ import { CacheManager } from './CacheManager';
 import { MediaInspector } from '../transcoding/MediaInspector';
 import { parseMagnet } from './MagnetHelper';
 import { getFallbackTrackers, mergeTrackers } from './TrackerConfig';
+import { installPeerAddressGuard } from './PeerAddressGuard';
 
 // Supported extension categories — used only for file listing badge; true playability via MediaInspector probe
 const PLAYABLE_EXTENSIONS = ['.mp4', '.webm', '.mp3', '.aac', '.wav', '.flac'];
@@ -89,6 +90,7 @@ export class TorrentSession {
   private lastProbeDecision: Map<string, {decision: string, moovAtEnd?: boolean}> = new Map();
   private downloadListenerAttached = false;
   private trackerDiagnosticsAttached = false;
+  private discoveredAddresses = new Set<string>();
   private lastSpeedLogAt = 0;
   private swarmHealthTimer: NodeJS.Timeout | null = null;
   private wireConnectedAt = new WeakMap<any, number>();
@@ -464,7 +466,17 @@ export class TorrentSession {
 
         this.torrent = this.client.add(this.input as any, addOpts as any);
         const torrentAny: any = this.torrent;
+        installPeerAddressGuard(torrentAny, this.client);
         this.configureTorrentWirePipeline(torrentAny);
+        // 'peer' means an accepted candidate. 'wire' means the handshake
+        // completed; conflating these hid hundreds of failed connections as
+        // "trackers returned nothing" in the UI.
+        torrentAny.on('peer', (peer: any) => {
+          const address = typeof peer === 'string' ? peer : peer?.id;
+          if (!address || this.discoveredAddresses.has(address) || this.discoveredAddresses.size >= 10000) return;
+          this.discoveredAddresses.add(address);
+          this.discoveryState.peersDiscovered = this.discoveredAddresses.size;
+        });
 
         console.log(`[TORRENT_SESSION_CREATED] id=${this.id} infoHash=${torrentAny.infoHash || parsed?.infoHash || 'pending'} name=${torrentAny.name || 'unknown'}`);
         console.log(`[PEX_STATUS] enabled=${config.TORRENT_PEX && !torrentAny.private} configured=${config.TORRENT_PEX} private=${!!torrentAny.private}`);
@@ -512,7 +524,6 @@ export class TorrentSession {
           if (this.options.onPeerWire && !this.options.onPeerWire(wire)) return;
           this.wireConnectedAt.set(wire, Date.now());
           this.tunePeerWire(torrentAny, wire, addr);
-          this.discoveryState.peersDiscovered++;
           this.discoveryState.peersConnected = torrentAny.numPeers ?? this.discoveryState.peersDiscovered;
           console.log(`[PEER_DISCOVERED] peer=${addr || wire.remoteAddress || 'unknown'} totalDiscovered=${this.discoveryState.peersDiscovered} connected=${this.discoveryState.peersConnected}`);
           console.log(`[PEERS_CONNECTED] ${this.discoveryState.peersConnected}`);
@@ -561,6 +572,12 @@ export class TorrentSession {
           stageTimers.forEach(clearInterval);
           if (this.discoveryTimer) { clearInterval(this.discoveryTimer); this.discoveryTimer = null; }
           this.isReady = true;
+          // Buffers do not always expose infoHash synchronously from client.add().
+          // Replace the temporary "buffer" marker as soon as metadata is parsed
+          // so retries, diagnostics, Redis keys and the UI all use the real hash.
+          if (torrentAny.infoHash) this.discoveryState.infoHash = torrentAny.infoHash;
+          this.discoveryState.dhtEnabled = !!(this.client as any).dht && !torrentAny.private;
+          this.discoveryState.trackersMerged = torrentAny.announce?.length || 0;
           this.lastAccessed = new Date();
           this.startupMetrics.metadataAt = Date.now();
           this.startupMetrics.peerCountAtMeta = torrentAny.numPeers ?? 0;
@@ -598,10 +615,13 @@ export class TorrentSession {
                 this.retryDiscovery();
                 const retryTimer = setTimeout(() => {
                   try {
-                    if ((torrentAny.numPeers || 0) === 0) {
-                      this.discoveryState.failedStage = 'PEER_DISCOVERY';
-                      this.discoveryState.lastError = 'No peers found for this torrent (trackers + DHT returned nothing). The swarm may be dead/private — try a different torrent. Seeding cannot start without downloading first.';
-                      console.error(`[LIKELY_INACTIVE_SWARM] id=${this.id} infoHash=${torrentAny.infoHash}`);
+                    if (!torrentAny.destroyed && (torrentAny.numPeers || 0) === 0) {
+                      const found = this.discoveryState.peersDiscovered;
+                      this.discoveryState.failedStage = found > 0 ? 'PEER_CONNECTION' : 'PEER_DISCOVERY';
+                      this.discoveryState.lastError = found > 0
+                        ? `${found} peer addresses found, but none has completed a usable connection. Discovery is continuing.`
+                        : 'No peer addresses returned yet. Discovery is continuing; this torrent may have no active seeders.';
+                      console.warn(`[SWARM_UNAVAILABLE] id=${this.id} infoHash=${torrentAny.infoHash} candidates=${found}`);
                     }
                   } catch {}
                 }, 30000);
@@ -654,7 +674,7 @@ export class TorrentSession {
               msg = `No peers discovered yet after ${elapsed.toFixed(1)}s. Discovery remains active; verify tracker/DHT reachability and retry announce. Trackers tried ${this.discoveryState.trackersMerged}.`;
             } else if (discovered>0 && peers===0) {
               code = 'PEERS_FOUND_BUT_UNREACHABLE';
-              msg = `Peers discovered (${discovered}) but none connected after ${elapsed.toFixed(1)}s — possibly NAT/firewall or WebRTC transport unavailable.`;
+              msg = `${discovered} peer addresses found, but none connected after ${elapsed.toFixed(1)}s. Native TCP/UDP discovery is continuing; the peers may be offline or unreachable.`;
             } else if (peers>0) {
               code = 'METADATA_NOT_AVAILABLE';
               msg = `Peers connected (${peers}) but metadata not retrieved after ${elapsed.toFixed(1)}s — peers may not have metadata or are slow.`;
@@ -716,7 +736,7 @@ export class TorrentSession {
       console.warn(`[RETRY_TRACKER_FAILED] ${error?.message || error}`);
     }
     try {
-      if (typeof discovery?._dhtAnnounce === 'function') {
+      if (!torrentAny?.private && discovery?.dht && typeof discovery?._dhtAnnounce === 'function') {
         discovery._dhtAnnounce();
         dht = true;
       }
@@ -1093,6 +1113,7 @@ export class TorrentSession {
 
     let status: NonNullable<TorrentSessionState['peerHealth']>['status'] = 'IDLE';
     if (!this.isReady) status = 'METADATA_LOADING';
+    else if (this.isFullyAvailable()) status = 'IDLE';
     else if (wires.length === 0) status = 'SEARCHING_PEERS';
     else if (useful === 0) status = 'PEERS_MISSING_WINDOW';
     else if (unchoked === 0) status = 'WAITING_FOR_UNCHOKE';
@@ -1105,7 +1126,7 @@ export class TorrentSession {
       useful,
       ready,
       pendingRequests,
-      stalledForMs: Math.max(0, Date.now() - this.lastVerifiedDownloadAt),
+      stalledForMs: this.isFullyAvailable() ? 0 : Math.max(0, Date.now() - this.lastVerifiedDownloadAt),
       recoveryAttempts: this.swarmRecoveryAttempts,
       status,
     };
@@ -1900,6 +1921,15 @@ export class TorrentSession {
    * Completely destroys the session, cleans up WebTorrent, and deletes download folder.
    */
   public async destroy(): Promise<void> {
+    // UI deletion, TTL cleanup and shutdown can race. WebTorrent does not call
+    // a second destroy callback, so all callers must share one completion.
+    if (!this.destroyPromise) this.destroyPromise = this.destroyInternal();
+    return this.destroyPromise;
+  }
+
+  private destroyPromise: Promise<void> | null = null;
+
+  private async destroyInternal(): Promise<void> {
     if (this.metadataTimeout) {
       clearTimeout(this.metadataTimeout);
     }
@@ -1923,7 +1953,7 @@ export class TorrentSession {
     this.clearPrioritySelections();
     this.lastBufferScheduleByFile.clear();
 
-    if (this.torrent) {
+    if (this.torrent && !(this.torrent as any).destroyed) {
       return new Promise<void>((resolve) => {
         this.torrent?.destroy(async () => {
           this.torrent = null;

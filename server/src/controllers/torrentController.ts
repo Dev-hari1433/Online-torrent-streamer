@@ -579,6 +579,7 @@ export class TorrentController {
         runtime: `Node.js ${process.version}`,
         dhtConfigured: process.env.DISABLE_DHT !== '1',
         dhtEnabled,
+        discovery: TorrentManager.getInstance().getDiscoveryRuntime(),
         nodeEnv: process.env.NODE_ENV || 'development',
         platform: process.platform,
         docker: fs.existsSync('/.dockerenv'),
@@ -862,6 +863,8 @@ export class TorrentController {
             }
           } else if (!res.headersSent) {
             res.status(500).json({ error: 'Lossless remux failed', details: err.message });
+          } else {
+            res.destroy(err);
           }
         });
         res.writeHead(200, hdrs);

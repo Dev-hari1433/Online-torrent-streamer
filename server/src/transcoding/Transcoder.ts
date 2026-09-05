@@ -106,9 +106,8 @@ export class Transcoder {
       const err: any = new Error('TRANSCODER_BUSY');
       err.status = 503;
       err.code = 'TRANSCODER_BUSY';
-      // Defer error to next tick so caller can handle
-      process.nextTick(() => outputStream.destroy(err));
-      return { stream: outputStream, command };
+      // Throw before the controller commits HTTP headers, allowing a real 503.
+      throw err;
     }
 
     command
@@ -130,7 +129,13 @@ export class Transcoder {
 
     // Register in queue for tracking
     const jobId = `remux-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    try { queue.tryAcquire(jobId, command); } catch {}
+    const slot = queue.tryAcquire(jobId, command);
+    if (!slot.accepted) {
+      const error: any = new Error('TRANSCODER_BUSY');
+      error.status = 503;
+      error.code = 'TRANSCODER_BUSY';
+      throw error;
+    }
     command.on('end', () => queue.kill(jobId));
     command.on('error', () => queue.kill(jobId));
 

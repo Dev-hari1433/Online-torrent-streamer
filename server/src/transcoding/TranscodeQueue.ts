@@ -33,7 +33,7 @@ export class TranscodeQueue {
   }
 
   canAccept(): boolean {
-    return this.active.size < this.maxConcurrent || this.waiting.length < 10;
+    return this.active.size < this.maxConcurrent;
   }
 
   getActiveCount(): number { return this.active.size; }
@@ -110,11 +110,9 @@ export class TranscodeQueue {
       command.on('error', () => { this.active.delete(id); this.processWaiting(); });
       return { accepted: true, position: 0 };
     }
-    if (this.waiting.length >= 10) {
-      return { accepted: false, position: -1 };
-    }
-    this.waiting.push({ job: {id, command, onError:()=>{}}, resolve: ()=>{}, reject: ()=>{} });
-    return { accepted: false, position: this.waiting.length };
+    // A synchronous caller cannot await a queued slot. Reject so HTTP can
+    // return 503; never create a phantom job or start FFmpeg beyond the limit.
+    return { accepted: false, position: -1 };
   }
 
   private processWaiting() {

@@ -50,6 +50,10 @@ const configSchema = z.object({
   // fixed router port can set both values explicitly (for example 6881).
   TORRENT_PORT: z.coerce.number().int().min(0).max(65535).default(0),
   DHT_PORT: z.coerce.number().int().min(0).max(65535).default(0),
+  // WebTorrent retries uTP several times before TCP, delaying TCP-only seeders
+  // beyond the metadata deadline. Default to TCP for prompt handshakes; UDP
+  // trackers and DHT remain enabled independently. uTP can be opted into.
+  TORRENT_UTP: z.enum(['0', '1', 'false', 'true']).default('false').transform((value) => value === '1' || value === 'true'),
   // WebTorrent applies maxConns to each torrent. A separate manager-level
   // budget prevents multiple active torrents from exceeding the host limit.
   TORRENT_MAX_CONNECTIONS: z.coerce.number().int().min(55).max(80).default(80),

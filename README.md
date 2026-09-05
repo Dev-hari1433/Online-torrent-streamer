@@ -110,6 +110,10 @@ TORRENT_PIPELINE_MAX_REQUESTS=64
 TORRENT_PEX=true
 TORRENT_UPNP=true
 TORRENT_NATPMP=true
+TORRENT_UTP=false
+# Optional DHT router override; learned public routing candidates are cached
+# across restarts and ping-verified before reuse.
+# DHT_BOOTSTRAP_NODES=dht.libtorrent.org:25401,router.bittorrent.com:6881
 STREAMING_UPLOAD_LIMIT_KBPS=1536
 PLAYBACK_CRITICAL_WINDOW_MB=30
 PLAYBACK_HIGH_WINDOW_MB=30
@@ -165,6 +169,45 @@ npm install --ignore-scripts
 npm run dev
 ```
 Open **[http://localhost:5173](http://localhost:5173)** to run the application.
+
+For uninterrupted playback while editing, run the compiled backend with
+`npm run build` followed by `npm start`. Development hot reload restarts the
+swarm and active FFmpeg pipes. Only one backend may own port 5000; a second
+instance now exits before initializing torrent sockets or cache cleanup.
+
+### Streaming verification and network diagnostics
+
+From `server/`, with the backend running:
+
+```bash
+npm run build
+npm test
+node scripts/playback-smoke.cjs
+node scripts/public-metadata-smoke.cjs
+```
+
+The playback test creates only a few MB of synthetic MP4/MKV media, serves it
+from a real native TCP seeder, and verifies upload/magnet metadata, HTTP byte
+ranges, FFmpeg timestamps, and identical decoded video frames. It removes its
+own sessions afterward; `--keep` retains them for manual browser testing.
+The public test resolves official Ubuntu metadata and verifies **zero ISO
+payload bytes**. It is a reachability check, not a bandwidth benchmark.
+
+`GET /health` reports the active process ID, listening TCP port and actual DHT
+routing-node count. A library `ready` event with zero nodes is **not** healthy
+DHT; Lumora retries bootstrap and saves up to 64 public contacts as restart
+hints. The Node backend needs outbound TCP and UDP access. TCP is the default
+peer transport; UDP trackers and DHT remain enabled. Set `TORRENT_UTP=true`
+only when needed and measure against TCP on the target network.
+
+Tracker success means peer addresses were received, not that those peers are
+reachable or uploading. Connected, unchoked and useful-piece peer counts are
+separate metrics. An empty/unreachable swarm cannot be made fast by increasing
+the local internet bandwidth. Startup times depend on swarm health, container
+headers and supported codecs; sub-five-second playback is not guaranteed.
+Remux output uses HTTP 200 chunked fragmented MP4, not fictitious source-byte
+206 ranges; direct files use real 206 byte ranges. Video is always copied;
+unsupported browser video codecs cannot be made compatible without re-encoding.
 
 ---
 

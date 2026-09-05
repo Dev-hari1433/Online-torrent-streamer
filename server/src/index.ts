@@ -16,13 +16,6 @@ const app = express();
 app.set('trust proxy', 1); // Trust Render's reverse proxy for rate limiting
 const server = http.createServer(app);
 
-// Warm the process-wide DHT routing table before the first magnet arrives.
-// This is intentionally fire-and-forget so HTTP startup is never blocked by
-// external bootstrap routers.
-TorrentManager.getInstance().warmup().catch((error) => {
-  console.warn('[DHT_WARMUP_FAILED]', error?.message || error);
-});
-
 // Apply Security Middlewares
 app.use(
   helmet({
@@ -66,6 +59,8 @@ app.get('/health', (_req, res) => {
     status: 'ok',
     uptime: process.uptime(),
     runtime: 'node-native-tcp-udp',
+    pid: process.pid,
+    discovery: TorrentManager.getInstance().getDiscoveryRuntime(),
     redis: RedisStore.health(),
     supabase: { enabled: SupabaseRepository.enabled },
     websocket: { path: config.WS_PATH, intervalMs: config.WS_BROADCAST_INTERVAL_MS },
@@ -80,15 +75,23 @@ app.use((_req, res) => {
 // Error handling middleware
 app.use(errorMiddleware);
 
-// Boot WebSocket server
 const socketServer = SocketServer.getInstance();
-socketServer.initialize(server);
 
-// Start cache background audit worker
-CleanupWorker.start();
+// Acquire the HTTP port before starting any torrent/cache workers. A second
+// process must never keep announcing or cleaning another process's cache after
+// EADDRINUSE (the old handler only logged the WebSocket error and stayed alive).
+server.on('error', (error: NodeJS.ErrnoException) => {
+  console.error(`[SERVER_START_FAILED] code=${error.code || 'UNKNOWN'} port=${config.PORT} ${error.message}`);
+  process.exit(1);
+});
 
 // Start HTTP Server
 server.listen(config.PORT, () => {
+  socketServer.initialize(server);
+  CleanupWorker.start();
+  TorrentManager.getInstance().warmup().catch((error) => {
+    console.warn('[DHT_WARMUP_FAILED]', error?.message || error);
+  });
   console.log(`==================================================`);
   console.log(`   Torrent Streaming Server listening on PORT: ${config.PORT}`);
   console.log(`   Client URL: ${config.CLIENT_URL}`);
@@ -96,7 +99,16 @@ server.listen(config.PORT, () => {
 });
 
 // Handle Graceful Shutdown
+let shuttingDown = false;
 const handleGracefulShutdown = async (signal: string) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  // Start the deadline before awaiting torrent destruction: a hung peer must
+  // not prevent a dev restart from releasing port 5000 indefinitely.
+  setTimeout(() => {
+    console.error('Forced exit triggered due to hanging connections.');
+    process.exit(1);
+  }, 10000).unref();
   console.log(`\n[${signal}] Initiating graceful shutdown...`);
 
   // Stop background intervals
@@ -116,17 +128,13 @@ const handleGracefulShutdown = async (signal: string) => {
     process.exit(0);
   });
 
-  // Force exit after 10 seconds if server hanging
-  setTimeout(() => {
-    console.error('Forced exit triggered due to hanging connections.');
-    process.exit(1);
-  }, 10000);
 };
 
 process.on('SIGINT', () => handleGracefulShutdown('SIGINT'));
 process.on('SIGTERM', () => handleGracefulShutdown('SIGTERM'));
 process.on('uncaughtException', (err) => {
   console.error('[UNCAUGHT EXCEPTION]', err);
+  void handleGracefulShutdown('uncaughtException');
 });
 process.on('unhandledRejection', (reason, promise) => {
   console.error('[UNHANDLED REJECTION] at:', promise, 'reason:', reason);
