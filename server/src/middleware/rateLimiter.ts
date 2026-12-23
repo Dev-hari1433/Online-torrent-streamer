@@ -6,7 +6,9 @@ import rateLimit from 'express-rate-limit';
  */
 export const generalLimiter = rateLimit({
   windowMs: 1 * 60 * 1000, // 1 minute
-  max: 120, // limit each IP to 120 requests per windowMs
+  // The player reports state every second on top of regular polling, and
+  // several viewers can share one address behind NAT.
+  max: 900, // limit each IP to 900 requests per windowMs
   message: {
     error: 'Too many requests from this IP, please try again after 1 minute.',
   },

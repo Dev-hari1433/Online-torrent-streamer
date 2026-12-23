@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { TorrentFile } from '../types';
 import { useTorrentDetails, useDiscoveryState } from '../hooks/useTorrents';
 import { useSocket } from '../context/SocketContext';
 import { Button } from '../components/UI/Button';
@@ -8,15 +9,42 @@ import { ChevronLeft, FileVideo, FileAudio, ArrowRight, Loader, Search, Wifi, Cl
 
 interface DetailsProps {
   torrentId: string;
+  /** Start the main video as soon as the file list is known. */
+  autoPlay?: boolean;
   onBack: () => void;
   onNavigate: (view: 'player', params: { torrentId: string; fileId: string; fileName: string; isTranscoding: boolean; initialMode: 'direct' | 'remux' | 'transcode'; duration?: number; traceId: string; playbackActionAt: number }) => void;
 }
 
-export const Details: React.FC<DetailsProps> = ({ torrentId, onBack, onNavigate }) => {
+export const Details: React.FC<DetailsProps> = ({ torrentId, autoPlay, onBack, onNavigate }) => {
   const { data: detailsData, isLoading, isError } = useTorrentDetails(torrentId);
   const { stats } = useSocket();
   const { data: discovery, refetch: refetchDiscovery } = useDiscoveryState(torrentId, !detailsData?.isReady);
   const [isRetrying, setIsRetrying] = useState(false);
+
+  const startPlayback = useCallback((file: TorrentFile) => {
+    const playbackActionAt = Date.now();
+    const traceId = globalThis.crypto?.randomUUID?.() || `play-${playbackActionAt}-${Math.random().toString(16).slice(2)}`;
+    const mode = file.playbackMode || 'direct';
+    onNavigate('player', {
+      torrentId,
+      fileId: file.id,
+      fileName: file.name,
+      isTranscoding: mode === 'transcode',
+      initialMode: mode,
+      duration: file.duration,
+      traceId,
+      playbackActionAt,
+    });
+  }, [onNavigate, torrentId]);
+
+  // Paste link -> film starts. Season packs still show the list to choose from.
+  const autoPlayed = useRef(false);
+  useEffect(() => {
+    if (!autoPlay || autoPlayed.current || !detailsData?.isReady) return;
+    autoPlayed.current = true;
+    const videos = detailsData.files.filter((file) => file.mimeType.startsWith('video/')).sort((a, b) => b.size - a.size);
+    if (videos.length && (videos.length === 1 || videos[0].size > videos[1].size * 3)) startPlayback(videos[0]);
+  }, [autoPlay, detailsData, startPlayback]);
 
   // Find the live stats for this torrent from websocket
   const liveSession = stats?.sessions?.find((s) => s.id === torrentId);
@@ -208,22 +236,7 @@ export const Details: React.FC<DetailsProps> = ({ torrentId, onBack, onNavigate 
                       <span className={`hidden lg:inline-block px-2.5 py-1 rounded border text-[10px] font-bold uppercase ${mode==='direct'?'bg-emerald-500/10 border-emerald-500/20 text-emerald-400':mode==='remux'?'bg-amber-500/10 border-amber-500/20 text-amber-400':'bg-red-500/10 border-red-500/20 text-red-400'}`}>{mode}</span>
                       {isFully && <span className="hidden sm:inline-block px-2 py-1 rounded bg-blue-500/10 border border-blue-500/20 text-blue-400 text-[10px] font-bold uppercase">Instant Seek</span>}
                       <Button
-                        onClick={() => {
-                          const playbackActionAt = Date.now();
-                          const traceId = globalThis.crypto?.randomUUID?.() || `play-${playbackActionAt}-${Math.random().toString(16).slice(2)}`;
-                          apiService.reportPlaybackEvent(torrentId, file.id, traceId, 'T0_USER_ACTION', playbackActionAt, { userActionAt: playbackActionAt }).catch(()=>{});
-                          const initialMode = (mode === 'remux' ? 'remux' : mode === 'transcode' ? 'transcode' : 'direct') as 'direct' | 'remux' | 'transcode';
-                          onNavigate('player', {
-                            torrentId,
-                            fileId: file.id,
-                            fileName: file.name,
-                            isTranscoding: mode==='transcode',
-                            initialMode,
-                            duration: (file as any).duration,
-                            traceId,
-                            playbackActionAt,
-                          })
-                        }}
+                        onClick={() => startPlayback(file)}
                         className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-slate-900 border border-slate-700/50 text-slate-200 hover:bg-primary hover:text-white hover:border-transparent transition-all"
                       >
                         <span>Stream</span> <ArrowRight className="w-3.5 h-3.5" />

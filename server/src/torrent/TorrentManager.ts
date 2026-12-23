@@ -9,6 +9,7 @@ import { TorrentSessionState } from './types';
 import { parseMagnet } from './MagnetHelper';
 import { DhtRoutingCache } from './DhtRoutingCache';
 import { RedisStore } from '../infra/RedisStore';
+import { HlsManager } from '../streaming/HlsJob';
 import { SupabaseRepository } from '../infra/SupabaseRepository';
 
 export class TorrentManager {
@@ -97,6 +98,7 @@ export class TorrentManager {
       this.dhtStartedAt = Date.now();
       const clientInstance = new WebTorrent(clientOpts) as Instance;
       this.client = clientInstance;
+      (clientInstance as any).throttleUpload(this.uploadLimit());
       console.log(`[CLIENT_INIT] runtime=node nativeTcpUdp=true persistent=true dht=${!dhtDisabled} tracker=true pex=${config.TORRENT_PEX} protocolEncryption=${config.TORRENT_PROTOCOL_ENCRYPTION} upnp=${config.TORRENT_UPNP} natPmp=${config.TORRENT_NATPMP} requestedTcpPort=${config.TORRENT_PORT || 'dynamic'} requestedDhtPort=${config.DHT_PORT || 'dynamic'} perTorrentMaxConns=${config.TORRENT_MAX_CONNECTIONS} globalMaxConns=${config.TORRENT_GLOBAL_MAX_CONNECTIONS} blockSize=16384 pipeline=${config.TORRENT_PIPELINE_MIN_REQUESTS}-${config.TORRENT_PIPELINE_MAX_REQUESTS} lsd=false`);
       console.log(`[DISCOVERY_STAGE] T_dht_init=0ms bootstrap=${dhtDisabled ? 0 : clientOpts.dht.bootstrap.length} nodes=${dhtDisabled ? 'disabled' : dhtBootstrap.join(',')}`);
 
@@ -209,12 +211,15 @@ export class TorrentManager {
     if (wasActive === active) return;
     if (active) this.activeStreamingSessions.add(sessionId);
     else this.activeStreamingSessions.delete(sessionId);
-    const limitBytesPerSecond = this.activeStreamingSessions.size > 0
-      ? Math.floor(config.STREAMING_UPLOAD_LIMIT_KBPS * 1024)
-      : -1;
+    const limitBytesPerSecond = this.uploadLimit();
     const client: any = this.client;
     if (client?.throttleUpload) client.throttleUpload(limitBytesPerSecond);
-    console.log(`[UPLOAD_THROTTLE] activeStreams=${this.activeStreamingSessions.size} limit=${limitBytesPerSecond < 0 ? 'unlimited' : `${config.STREAMING_UPLOAD_LIMIT_KBPS}KB/s`}`);
+    console.log(`[UPLOAD_THROTTLE] activeStreams=${this.activeStreamingSessions.size} limit=${limitBytesPerSecond < 0 ? 'unlimited' : `${limitBytesPerSecond / 1024}KB/s`}`);
+  }
+
+  private uploadLimit(): number {
+    const kilobytes = this.activeStreamingSessions.size > 0 ? config.STREAMING_UPLOAD_LIMIT_KBPS : config.IDLE_UPLOAD_LIMIT_KBPS;
+    return kilobytes < 0 ? -1 : Math.floor(kilobytes * 1024);
   }
 
   /** Enforce a process-wide connection budget across WebTorrent swarms. */
@@ -248,6 +253,15 @@ export class TorrentManager {
    */
   public async addTorrent(input: string | Buffer, options: { deselect?: boolean } = { deselect: true }): Promise<TorrentSessionState> {
     const client = await this.ensureClient();
+
+    // WebTorrent refuses a second copy of a torrent, so uploading the same
+    // .torrent again must reopen the running session.
+    if (Buffer.isBuffer(input)) {
+      const parsed = await this.parseTorrentFile(input);
+      const running = Array.from(this.sessions.values()).find((s) => s.getStats().infoHash?.toLowerCase() === parsed.infoHash);
+      if (running?.isReady) return running.getStats();
+      if (running) await this.removeTorrent(running.id); // the file has the metadata the magnet lacks
+    }
 
     // Generate a session ID
     const sessionId = randomUUID();
@@ -365,6 +379,15 @@ export class TorrentManager {
     }
   }
 
+  private async parseTorrentFile(input: Buffer): Promise<{ infoHash: string }> {
+    const { default: parseTorrent } = await (eval('import("parse-torrent")') as Promise<any>);
+    try {
+      return await parseTorrent(input);
+    } catch {
+      throw Object.assign(new Error('This is not a valid .torrent file'), { status: 400, code: 'INVALID_TORRENT' });
+    }
+  }
+
   /**
    * Retrieves a specific session by ID.
    */
@@ -400,6 +423,7 @@ export class TorrentManager {
     const session = this.sessions.get(id);
     if (!session) return false;
 
+    await HlsManager.removeForTorrent(id);
     await session.destroy();
     this.sessions.delete(id);
     CacheManager.removeSessionTracking(id);
@@ -453,6 +477,7 @@ export class TorrentManager {
 
       for (const session of sortedSessions) {
         if (!isExceeded) break;
+        if (this.activeStreamingSessions.has(session.id)) continue; // never cut off a viewer
         console.log(`[Cleanup] Evicting oldest session: ${session.id} (${session.getStats().name})`);
         await this.removeTorrent(session.id);
         isExceeded = await CacheManager.checkCacheLimitExceeded();

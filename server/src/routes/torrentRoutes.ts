@@ -45,6 +45,9 @@ router.get('/:torrentId/stream/:fileId', TorrentController.streamFile);
 router.get('/:id/stream/:fileId', TorrentController.streamFile);
 router.head('/:torrentId/stream/:fileId', TorrentController.streamFile);
 router.head('/:id/stream/:fileId', TorrentController.streamFile);
+router.post('/:id/hls/:fileId', generalLimiter, TorrentController.startHls);
+router.get('/:id/hls/:jobId/status', TorrentController.getHlsStatus);
+router.get('/:id/hls/:jobId/:name', TorrentController.getHlsFile);
 router.get('/:id/subtitles', generalLimiter, TorrentController.getSubtitles);
 router.get('/:id/subtitles/:fileId', generalLimiter, TorrentController.getSubtitleFile);
 

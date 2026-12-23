@@ -8,6 +8,7 @@ import { MediaInspector } from '../transcoding/MediaInspector';
 import { parseMagnet } from './MagnetHelper';
 import { getFallbackTrackers, mergeTrackers } from './TrackerConfig';
 import { installPeerAddressGuard } from './PeerAddressGuard';
+import { PieceRange, WindowedPieceStore } from './WindowedPieceStore';
 
 // Supported extension categories — used only for file listing badge; true playability via MediaInspector probe
 const PLAYABLE_EXTENSIONS = ['.mp4', '.webm', '.mp3', '.aac', '.wav', '.flac'];
@@ -92,6 +93,8 @@ export class TorrentSession {
   private trackerDiagnosticsAttached = false;
   private discoveredAddresses = new Set<string>();
   private lastSpeedLogAt = 0;
+  private lastProgressAt = 0;
+  private sequentialReaders = 0;
   private swarmHealthTimer: NodeJS.Timeout | null = null;
   private wireConnectedAt = new WeakMap<any, number>();
   private lastObservedDownloaded = 0;
@@ -242,6 +245,15 @@ export class TorrentSession {
       // Rich probing is deliberately moved out of the critical path. Once a real
       // frame exists it is safe to gather codec/track details in the background.
       setTimeout(() => this.ensureMediaInfo(fileId).catch(() => {}), 0);
+      // The seek index of an MKV sits at its end. Fetch it now that playback
+      // runs, or the viewer's first seek has to wait for it.
+      const file = this.getWebTorrentFile(fileId);
+      if (file && /\.(mkv|webm)$/i.test(file.name) && !this.isFullyAvailable()) {
+        // Small, and above the video window: that window rolls forward and would
+        // otherwise keep outranking the index for as long as the film plays.
+        const indexBytes = 768 * 1024;
+        this.executePieceSelection(fileId, Math.max(0, file.length - indexBytes), 'metadata', indexBytes, 110);
+      }
       if (this.backgroundResumeTimer) clearTimeout(this.backgroundResumeTimer);
       this.backgroundResumeTimer = setTimeout(() => this.resumeBackgroundDownload('post-first-frame safety timer'), 12000);
       if (this.backgroundResumeTimer?.unref) this.backgroundResumeTimer.unref();
@@ -293,7 +305,9 @@ export class TorrentSession {
       this.resumeBackgroundDownload('healthy playback buffer');
     }
 
-    if (reschedule && !trace.telemetry.paused && !trace.telemetry.seeking && trace.telemetry.duration > 0) {
+    // While FFmpeg reads the source, the window follows its exact byte position
+    // (see trackSequentialRead); a time-based estimate would only disturb it.
+    if (reschedule && this.sequentialReaders === 0 && !trace.telemetry.paused && !trace.telemetry.seeking && trace.telemetry.duration > 0) {
       const nextTime = Math.min(trace.telemetry.duration - 0.1, trace.telemetry.currentTime + trace.telemetry.bufferedSeconds);
       const previous = this.lastBufferScheduleByFile.get(fileId);
       const now = Date.now();
@@ -390,7 +404,16 @@ export class TorrentSession {
     let addOpts: any = {
       path: this.downloadPath,
       deselect: this.options.deselect !== false,
+      storeCacheSlots: config.TORRENT_MEMORY_PIECES,
     };
+    if (config.TORRENT_CACHE_WINDOW_MB > 0) {
+      addOpts.store = WindowedPieceStore;
+      addOpts.storeOpts = {
+        maxBytes: config.TORRENT_CACHE_WINDOW_MB * 1024 * 1024,
+        getProtectedRanges: () => this.getProtectedPieces(),
+        onSizeChange: (bytes: number) => CacheManager.updateSessionSize(this.id, bytes),
+      };
+    }
     let parsed: any = null;
 
     console.log(`[MAGNET_SUBMITTED] id=${this.id} type=${isMagnet ? 'magnet' : 'torrent-buffer'} size=${typeof this.input === 'string' ? (this.input as string).length : (this.input as Buffer).length}`);
@@ -867,19 +890,17 @@ export class TorrentSession {
       // Sparse torrent files report their final logical size before the pieces exist.
       // ffprobe on that path reads holes as zeroes; probing the local raw endpoint
       // instead makes ffprobe issue real byte ranges that the torrent can prioritize.
-      const probeInput = this.isFullyAvailable()
+      const probeInput = this.isFullyAvailable() && fs.existsSync(absolutePath)
         ? absolutePath
         : `http://127.0.0.1:${config.PORT}/api/torrents/${this.id}/stream/${fileId}?raw=true&probe=true`;
       if (!this.startupMetrics.probeStartedAt) this.startupMetrics.probeStartedAt = Date.now();
       const probeStartedAt = Date.now();
-      // Hard 15s cap: ffprobe over a torrent-fed HTTP stream can hang forever
-      // when no pieces arrive (0-peer swarm). Never hold the probe promise —
-      // playback decisions already proceed on provisional mode.
-      const probeTimeout = new Promise<any>(resolve => setTimeout(() => resolve(null), 15000));
-      const probe = await Promise.race([
-        MediaInspector.probe(probeInput, path.extname(file.name)).catch(()=>null as any),
-        probeTimeout,
-      ]);
+      // The inspector enforces its own deadline, so a swarm without peers
+      // cannot hold this promise forever.
+      const result = await MediaInspector.probe(probeInput, path.extname(file.name)).catch(()=>null as any);
+      // A failed probe is a guess from the file extension. Remembering it would
+      // leave the title without a duration (and so without seeking) for good.
+      const probe = result?.reason?.startsWith('probe failed') ? null : result;
       const probeEndedAt = Date.now();
       if (!this.startupMetrics.probeEndedAt) this.startupMetrics.probeEndedAt = probeEndedAt;
       console.log(`[MEDIA_PROBE] file=${file.name} input=${this.isFullyAvailable() ? 'filesystem' : 'range-stream'} elapsedMs=${probeEndedAt-probeStartedAt} success=${!!probe?.duration}`);
@@ -1044,6 +1065,8 @@ export class TorrentSession {
     if (this.downloadListenerAttached || !this.torrent) return;
     this.downloadListenerAttached = true;
     try {
+      // `torrent.downloaded` walks every piece. Reading it for each 16 KB block
+      // costs millions of iterations per second on a large torrent.
       const recordVerifiedProgress = () => {
         const downloaded = Math.max(0, Number(this.torrent?.downloaded) || 0);
         if (downloaded <= this.lastObservedDownloaded) return;
@@ -1053,8 +1076,14 @@ export class TorrentSession {
           this.discoveryState.stage = 'METADATA_RECEIVED';
         }
       };
-      (this.torrent as any).on('verified', recordVerifiedProgress);
+      (this.torrent as any).on('verified', () => {
+        this.lastVerifiedDownloadAt = Date.now();
+        this.recordAvailablePlaybackPieces();
+      });
       this.torrent.on('download', (bytes: number) => {
+        const progressAt = Date.now();
+        if (progressAt - this.lastProgressAt < 250) return;
+        this.lastProgressAt = progressAt;
         recordVerifiedProgress();
         this.recordAvailablePlaybackPieces();
         if(!this.startupMetrics.firstPieceAt && this.torrent && this.torrent.downloaded > 0){
@@ -1065,10 +1094,7 @@ export class TorrentSession {
           this.startupMetrics.firstByteAt = Date.now();
           console.log(`[STARTUP] first 32KB in ${(this.startupMetrics.firstByteAt - this.startupMetrics.metadataAt)/1000}s`);
         }
-        // Update incremental cache accounting every ~1MB to avoid thrashing
-        if (this.torrent && this.torrent.downloaded % (1024 * 1024) < 50000) {
-          CacheManager.updateSessionSize(this.id, this.torrent.downloaded);
-        }
+        CacheManager.updateSessionSize(this.id, this.lastObservedDownloaded);
         const now = Date.now();
         if (this.torrent && now - this.lastSpeedLogAt >= 5000) {
           this.lastSpeedLogAt = now;
@@ -1423,6 +1449,10 @@ export class TorrentSession {
   private selectPrimaryVideoBackground(torrentAny: any): boolean {
     const file = this.primaryVideoFileId !== null ? this.getWebTorrentFile(this.primaryVideoFileId) : null;
     if (!file || !this.torrent) return false;
+    // Downloading a whole film into a window smaller than it would evict and
+    // re-download forever; the rolling read-ahead covers playback instead.
+    const budget = config.TORRENT_CACHE_WINDOW_MB * 1024 * 1024;
+    if (budget > 0 && file.length > budget * 0.8) return false;
     const pieceLength = this.torrent.pieceLength;
     const fileOffset = (file as any).offset ?? 0;
     const startPiece = Math.floor(fileOffset / pieceLength);
@@ -1668,6 +1698,45 @@ export class TorrentSession {
     this.executePieceSelection(fileId, safeStartByte, role);
   }
 
+  /** Pieces the windowed cache must keep: read-ahead plus container indexes. */
+  private getProtectedPieces(): PieceRange[] {
+    const ranges: PieceRange[] = this.activePrioritySelections.map(({ start, end }) => ({ start, end }));
+    const last = this.lastExecutedSelection;
+    const file = this.getWebTorrentFile(last?.fileId ?? this.primaryVideoFileId ?? '');
+    if (!file || !this.torrent) return ranges;
+    const { pieceLength } = this.torrent;
+    const offset = (file as any).offset ?? 0;
+    const piece = (byte: number) => Math.floor((offset + Math.min(file.length - 1, Math.max(0, byte))) / pieceLength);
+    if (last) ranges.push({ start: Math.max(0, last.startPiece - 1), end: last.windowEnd });
+    // Every seek re-reads the header and the index (MKV cues, MP4 moov).
+    ranges.push({ start: piece(0), end: piece(4 * 1024 * 1024) });
+    ranges.push({ start: piece(file.length - 8 * 1024 * 1024), end: piece(file.length - 1) });
+    return ranges;
+  }
+
+  /**
+   * Lets a sequential reader (FFmpeg) steer the download window by its real
+   * position. Time-to-byte estimates can be tens of MB off in films with an
+   * uneven bitrate; the reader knows the exact spot. Header and index lookups
+   * are ignored.
+   */
+  public trackSequentialRead(fileId: string, start: number): { advance: (position: number) => void; close: () => void } {
+    const length = this.getWebTorrentFile(fileId)?.length || 0;
+    const edge = 4 * 1024 * 1024;
+    const isLookup = start < edge || start > length - edge;
+    let open = false;
+    return {
+      advance: (position) => {
+        if (isLookup && position - start < edge) return;
+        if (!open) { open = true; this.sequentialReaders++; }
+        this.selectFileForStreaming(fileId, position, 'buffer');
+      },
+      close: () => {
+        if (open) { open = false; this.sequentialReaders--; }
+      },
+    };
+  }
+
   private clearPrioritySelections(role?: SelectionRole): void {
     if (!this.torrent) return;
     const torrentAny: any = this.torrent;
@@ -1766,7 +1835,7 @@ export class TorrentSession {
    */
   private cancelObsoleteRequestsForPlayback(): number {
     if (this.activePrioritySelections.length > 0) {
-      const playbackSelections = this.activePrioritySelections.filter(s => s.role !== 'metadata');
+      const playbackSelections = this.activePrioritySelections.filter(s => s.role !== 'metadata' && s.priority > 0);
       const selections = playbackSelections.length > 0 ? playbackSelections : this.activePrioritySelections;
       const minPiece = Math.min(...selections.map(s => s.start));
       const maxPiece = Math.max(...selections.map(s => s.end));
@@ -1778,7 +1847,7 @@ export class TorrentSession {
     return 0;
   }
 
-  private executePieceSelection(fileId: string, startByte: number, role: SelectionRole, windowBytesOverride?: number): void {
+  private executePieceSelection(fileId: string, startByte: number, role: SelectionRole, windowBytesOverride?: number, metadataPriority = 90): void {
     const file = this.getWebTorrentFile(fileId);
     if (!this.torrent || !file) return;
     if (!this.startupMetrics.firstPieceRequestedAt) this.startupMetrics.firstPieceRequestedAt = Date.now();
@@ -1801,8 +1870,19 @@ export class TorrentSession {
     const totalAheadBytes = role === 'metadata'
       ? criticalAheadBytes
       : Math.max(criticalAheadBytes, Math.floor(config.PLAYBACK_HIGH_WINDOW_MB * megabyte));
-    const immediateEnd = Math.min(endPiece, startPiece + Math.max(1, Math.ceil(criticalAheadBytes / pieceLength)) - 1);
-    const windowEnd = Math.min(endPiece, startPiece + Math.max(1, Math.ceil(totalAheadBytes / pieceLength)) - 1);
+    // An index range rarely starts on a piece boundary; counting pieces from its
+    // start would miss the final one, which is where the index often lives.
+    const metadataEnd = Math.min(endPiece, Math.floor((fileSeekOffset + criticalAheadBytes - 1) / pieceLength));
+    const immediateEnd = role === 'metadata' ? metadataEnd : Math.min(endPiece, startPiece + Math.max(1, Math.ceil(criticalAheadBytes / pieceLength)) - 1);
+    const windowEnd = role === 'metadata' ? metadataEnd : Math.min(endPiece, startPiece + Math.max(1, Math.ceil(totalAheadBytes / pieceLength)) - 1);
+    // Idle read-ahead: only reached once every block of the window above is
+    // already requested, so it uses spare bandwidth and never delays playback.
+    const cacheBudget = config.TORRENT_CACHE_WINDOW_MB * megabyte;
+    const prefetchBytes = Math.min(
+      config.PLAYBACK_PREFETCH_WINDOW_MB * megabyte,
+      cacheBudget > 0 ? Math.max(0, cacheBudget * 0.6 - totalAheadBytes) : Infinity,
+    );
+    const prefetchEnd = role === 'metadata' ? windowEnd : Math.min(endPiece, windowEnd + Math.floor(prefetchBytes / pieceLength));
     // P0: Duplicate suppression — server auto-startup + client prioritize(0)
     // arrive ~50ms apart for the identical window. Re-clearing + re-selecting
     // the same pieces only churns WebTorrent's selection list and delays T6.
@@ -1826,7 +1906,8 @@ export class TorrentSession {
     }
     if (role === 'metadata') this.clearPrioritySelections('metadata');
     else this.clearPlaybackPrioritySelections();
-    const cancelled = role === 'metadata' ? 0 : this.cancelObsoleteRequests(startPiece, windowEnd);
+    // A rolling advance keeps its in-flight requests: they are the next pieces.
+    const cancelled = role === 'metadata' || role === 'buffer' ? 0 : this.cancelObsoleteRequests(startPiece, windowEnd);
 
     const activeTraceId = this.activeTraceByFile.get(fileId);
     const trace = activeTraceId ? this.playbackTraces.get(activeTraceId) : null;
@@ -1851,7 +1932,7 @@ export class TorrentSession {
     }
 
     if (role === 'metadata') {
-      this.addPrioritySelection(role, startPiece, windowEnd, 90);
+      this.addPrioritySelection(role, startPiece, windowEnd, metadataPriority);
     } else if (role === 'seek') {
       // Tier 1: Immediate target seek window (priority: 100, critical)
       this.addPrioritySelection(role, startPiece, immediateEnd, 100);
@@ -1863,6 +1944,9 @@ export class TorrentSession {
       // Tier 2: 25-60MB high-priority window (priority: 70)
       if (immediateEnd < windowEnd) this.addPrioritySelection(role, immediateEnd + 1, windowEnd, 70);
     }
+
+    // Priority 0 matters: WebTorrent shuffles selections with a truthy priority.
+    if (prefetchEnd > windowEnd) this.addPrioritySelection(role, windowEnd + 1, prefetchEnd, 0);
 
     // WebTorrent distributes outstanding block requests across all unchoked wires.
     // Mark several critical pieces at once so acquisition is pipelined rather than

@@ -17,3 +17,5 @@ cache/
 session-*.md
 /server/test-upload.js
 /server/test-video.js
+client/out/
+*.tsbuildinfo

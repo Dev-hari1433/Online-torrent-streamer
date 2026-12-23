@@ -24,7 +24,9 @@ const SocketContext = createContext<SocketContextProps>({
 export const useSocket = () => useContext(SocketContext);
 
 function getWebSocketUrl(): string {
-  const configured = process.env.NEXT_PUBLIC_WS_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000';
+  const configured = process.env.NEXT_PUBLIC_WS_URL
+    || (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:5000')
+    || window.location.origin;
   const url = new URL(configured);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.pathname = process.env.NEXT_PUBLIC_WS_PATH || '/ws';

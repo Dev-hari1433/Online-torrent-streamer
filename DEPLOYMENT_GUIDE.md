@@ -1,141 +1,78 @@
-# Production Deployment Guide
+# Deployment guide
 
-This guide provides instructions and best practices for deploying the Torrent Streaming Platform in a production environment.
+The [README](README.md#deploy) covers Render + Vercel. This page is for running Lumora elsewhere and for sizing it.
 
----
+## What it needs
 
-## 🖥️ System Requirements
+Video is copied, never re-encoded, so no GPU and little CPU are needed. Plan for network and disk.
 
-Because the streaming engine performs **on-the-fly video transcoding** using FFmpeg, system hardware requirements depend heavily on the expected number of concurrent transcoded streams.
+| | Minimum | Comfortable |
+| :-- | :-- | :-- |
+| CPU | 0.1 core, one viewer | 1 core or more |
+| RAM | 512 MB | 1–2 GB |
+| Disk | 1–2 GB with `TORRENT_CACHE_WINDOW_MB` | SSD, room for whole films |
+| Outbound traffic | The size of every film watched | – |
 
-### Recommended Specifications
+Outbound TCP and UDP must be allowed. An open incoming port is optional; set `TORRENT_PORT` if you forward one.
 
-| Workload Profile | CPU Cores | RAM | Storage |
-| :--- | :--- | :--- | :--- |
-| **Light** (1-2 concurrent transcodes) | 2 Cores | 4 GB | 100 GB SSD |
-| **Medium** (3-5 concurrent transcodes) | 4 Cores | 8 GB | 250 GB NVMe |
-| **High** (6+ concurrent transcodes) | 8+ Cores / GPU | 16 GB | 500+ GB NVMe |
+### Small hosts
 
-> [!WARNING]
-> **Disk I/O**: BitTorrent downloads perform heavy concurrent writes and reads. An SSD or NVMe drive is highly recommended over mechanical HDDs to prevent high seek times and buffer underruns during media play.
+Use the values in [`render.yaml`](render.yaml). The ones that matter most:
 
----
+- `TORRENT_CACHE_WINDOW_MB` limits disk use per torrent.
+- `PLAYBACK_*_WINDOW_MB` stay small, so downloading does not take the CPU that FFmpeg needs.
+- `TORRENT_PROTOCOL_ENCRYPTION=false` avoids costly handshakes. Peers that insist on encryption are lost.
+- `*_UPLOAD_LIMIT_KBPS` limit seeding where traffic is metered.
 
-## 🐳 Docker Production Setup
+## One container
 
-For general deployments, Docker Compose manages compiling both containers, mounting persistent volumes, and networking.
+```bash
+docker build -t lumora .
+docker run -d --restart unless-stopped -p 10000:10000 -e PORT=10000 -v lumora-cache:/tmp/lumora-cache lumora
+```
 
-### Build and Launch
+API and web client share one address, so `CLIENT_URL` is not needed.
 
-1. Clone or copy the project files to your server.
-2. Build and start the containers in detached daemon mode:
-   ```bash
-   docker compose -f docker/docker-compose.yml up -d --build
-   ```
-3. Verify that both containers are running correctly:
-   ```bash
-   docker compose -f docker/docker-compose.yml ps
-   ```
+## Behind nginx
 
-### Volume Caching
-By default, the compose file creates a named volume `torrent-stream-cache` mapped to `/usr/src/app/cache` inside the server. This ensures that:
-- Downloaded chunks are cached and reused if the server restarts.
-- System limits do not cause container overlay filesystem inflation.
-
----
-
-## 🔒 Security & Reverse Proxy
-
-In production, it is highly recommended to place this app behind a reverse proxy (like **Nginx** or **Caddy**) to enable SSL (HTTPS/WSS) and protect backend API ports.
-
-### Nginx SSL Configuration Example
-
-Below is a production Nginx block configured to handle HTTP range requests, native WebSocket upgrades, and secure CORS:
+WebSocket upgrades and unbuffered media are the two things to get right:
 
 ```nginx
 server {
-    listen 80;
-    server_name stream.yourdomain.com;
-    return 301 https://$host$request_uri;
-}
+    listen 443 ssl;
+    server_name stream.example.com;
+    # ssl_certificate ...; ssl_certificate_key ...;
 
-server {
-    listen 443 ssl http2;
-    server_name stream.yourdomain.com;
+    client_max_body_size 50m;          # .torrent uploads
 
-    ssl_certificate /etc/letsencrypt/live/stream.yourdomain.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/stream.yourdomain.com/privkey.pem;
-
-    # React Client
     location / {
-        proxy_pass http://localhost:5173;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-
-    # Express Rest API
-    location /api/ {
-        proxy_pass http://localhost:5000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        # Disable buffering for transcoded streams
-        proxy_buffering off;
-        
-        # Adjust request timeouts for long video requests
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-    }
-
-    # Native WebSocket telemetry (shared port with Express)
-    location /ws {
-        proxy_pass http://localhost:5000;
+        proxy_pass http://127.0.0.1:10000;
         proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        
-        proxy_read_timeout 86400s;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
     }
 }
 ```
 
----
+with this in the `http` block:
 
-## ⚙️ Performance Tuning
-
-### 1. Adjusting Cache Thresholds
-If your server has a large storage array, you can expand the cache limits in `docker-compose.yml`:
-```yaml
-environment:
-  - MAX_CACHE_SIZE_GB=500  # Expand cache limit to 500GB
-  - TORRENT_TTL_HOURS=24   # Keep inactive sessions alive for 24 hours
+```nginx
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
 ```
 
-### 2. FFmpeg Capacity
-Lumora stream-copies video (`-c:v copy`) and only normalizes audio, so a GPU is
-not required for the supported remux path. Capacity planning should focus on
-network sockets, disk I/O, Redis availability, and the small AAC audio encode.
+There is no login. On a public server, add access control in the proxy, for example `auth_basic` or your identity provider.
 
----
+## Troubleshooting
 
-## 🛠️ Troubleshooting
-
-### Issue: Magnet links hang on "Resolving torrent metadata..."
-* **Cause**: The server cannot find peers to download the torrent metadata file.
-* **Fix**: Ensure the server container has open outbound connection access to port range `6881-6889` (default BitTorrent client ports) and can query external trackers. Check tracker blocks in firewalls.
-
-### Issue: "EPERM: operation not permitted" or cache directory errors
-* **Cause**: The server process lacks permissions to write files inside the cache directory.
-* **Fix**: Run `chmod -R 777 cache` or ensure that the user owning the docker service has complete read/write access to the mounted volume directory on the host.
-
-### Issue: High CPU usage
-* **Cause**: Real-time transcoding processes.
-* **Fix**: Direct play movies whenever possible. If videos require transcoding, lower CPU usage by reducing the output resolution (add `-vf scale=-2:720` to FFmpeg commands inside `Transcoder.ts` to scale videos to 720p).
+| Symptom | Check |
+| :-- | :-- |
+| "Searching for peers" never ends | `/health` → `dhtReady`; `/api/torrents/diagnostics/network` |
+| Web client cannot reach the API | `CLIENT_URL` must match the browser's address exactly; `NEXT_PUBLIC_API_URL` is fixed at build time, so redeploy the client after changing it |
+| Playback stalls while the download is fast | CPU limit reached: use the small-host settings |
+| "This browser cannot decode HEVC" | Use a browser with HEVC support or an H.264 release |
+| "Cannot find module" on start | Run `npm ci` in `server/` again; the lock file must match |

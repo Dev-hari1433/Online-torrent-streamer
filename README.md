@@ -1,243 +1,243 @@
-# LUMORA — Cinematic Stream
+<p align="center">
+  <img src="client/public/logo.svg" alt="Lumora" width="420">
+</p>
 
-![Lumora](client/public/logo.svg)
+<p align="center">
+  <b>Paste a magnet link. The film starts.</b><br>
+  A self-hosted web app that streams torrents to the browser while they download.
+</p>
 
-A premium, high-performance OTT streaming platform built on BitTorrent + FFmpeg. **LUMORA** streams magnet links and .torrent files with a Netflix-grade player, luminous design, and intelligent streaming core. Features direct range streaming, lossless video remux (`-c:v copy`), continuously synchronized AAC audio, adaptive piece scheduling, fully-cached optimization, HDR-aware metadata, and real-time swarm analytics.
+<p align="center">
+  <img alt="Node.js 22" src="https://img.shields.io/badge/Node.js-22-339933?logo=nodedotjs&logoColor=white">
+  <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white">
+  <img alt="Next.js 16" src="https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white">
+  <img alt="FFmpeg" src="https://img.shields.io/badge/FFmpeg-lossless-007808?logo=ffmpeg&logoColor=white">
+  <img alt="Docker" src="https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white">
+</p>
 
-> **Brand:** LUMORA — from *LUMEN* (light) + *AURA* (atmosphere). The aura of cinema light — fast as light, calm as cinema. Premium, short, global, memorable. Domain: `lumora.stream` / `lumora.tv` / `getlumora.com`.
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#deploy">Deploy</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#api">API</a> ·
+  <a href="#faq">FAQ</a>
+</p>
 
----
+<p align="center">
+  <img src="docs/player.jpg" alt="Sintel playing in Lumora" width="860">
+</p>
 
-## 🚀 Key Features
+<p align="center"><sub>Sintel © Blender Foundation, <a href="https://durian.blender.org">durian.blender.org</a>, CC BY 3.0</sub></p>
 
-* **Magnet & Torrent Uploads**: Stream via magnet links or file uploads.
-* **Direct & Synchronized Streaming**: Plays browser-compatible formats natively using range requests and remuxes other containers to fragmented MP4. Video is always stream-copied; audio uses bounded clock correction, keyframe-consistent seeks, and an optional ±2-second manual sync adjustment.
-* **Sequential Priority Selection**: Re-prioritizes BitTorrent network pieces dynamically based on the current playhead position.
-* **Dynamic Analytics Dashboard**: Visualizes real-time bandwidth (download/upload speed) and active peer swarm sizing with smooth Recharts area curves.
-* **Redis Fast Path**: Reuses cached `.torrent` metadata for seven days and stores short-lived active-session telemetry without putting media bytes in Redis.
-* **Supabase Persistence**: Server-only catalog writes, authenticated user stream history, and row-level security policies.
-* **Automatic Cache Management**: Cleans up inactive torrents older than TTL and evicts oldest items (LRU) when the cache limit is reached.
-* **Graceful Lifecycle Shutdowns**: Binds to process interrupts to safely cancel network clients and flush memory cache.
-* **Subtitles Conversion**: Dynamically parses SRT subtitle files and converts them to WebVTT streams for native browser rendering.
+## Features
 
----
+- **Starts by itself.** Add a magnet link or a `.torrent` file; the main video plays as soon as enough of it has arrived.
+- **Original quality.** Video is never re-encoded. Only audio that browsers cannot decode (AC3, DTS) is converted.
+- **Plays MKV, not just MP4.** Other containers are repackaged on the fly into HLS.
+- **Seek anywhere.** The swarm is redirected to the exact spot you jump to.
+- **Films larger than the disk.** An optional moving cache deletes what you have already watched.
+- **Recovers by itself.** If a stream breaks, the player reopens it at the same second.
+- **Audio tracks and subtitles.** Switch tracks while watching; `.srt` and `.vtt` files in the torrent are picked up and stay in sync.
+- **Runs on very little.** Works within 512 MB of RAM and a fraction of a CPU.
+- **Live statistics.** Peers, speed, buffer and cache, over WebSocket.
 
-## 🛠️ Tech Stack
+## Quick start
 
-### Backend
-* **Runtime**: Node.js 22 & TypeScript
-* **Server Framework**: Express
-* **P2P Engine**: WebTorrent 3 (the maintained successor to the archived `webtorrent-hybrid` package)
-* **State/Cache**: Redis with one multiplexed `ioredis` command connection and dedicated pub/sub connection
-* **Database/Auth**: Supabase PostgreSQL and Auth
-* **Real-time Gateway**: Native WebSockets (`ws`) with one room per infoHash at 500 ms cadence
-* **Validator**: Zod Schema
-* **Transcoder**: FFmpeg & Fluent-FFmpeg
-* **Security**: Express Rate Limiting & Helmet
+With [Docker](https://docs.docker.com/get-docker/):
 
-### Frontend
-* **UI Framework**: Next.js App Router, React & TypeScript
-* **Styles**: TailwindCSS (Netflix-inspired custom theme)
-* **API Client**: Axios & TanStack React Query
-* **Media Player**: Video.js
-* **Charts**: Recharts
-
----
-
-## 📁 Folder Structure
-
-```
-torrent-stream-platform/
-├── README.md               # Project documentation
-├── docker-compose.yml      # Root orchestrator
-├── docker/
-│   ├── Dockerfile.client   # React multi-stage Dockerfile
-│   └── Dockerfile.server   # Node + FFmpeg server Dockerfile
-├── server/
-│   ├── src/
-│   │   ├── index.ts        # Server entrypoint
-│   │   ├── config.ts       # Validated environment configs
-│   │   ├── routes/         # HTTP routers
-│   │   ├── controllers/    # Request controllers
-│   │   ├── torrent/        # TorrentManager, TorrentSession & CacheManager
-│   │   ├── transcoding/    # FFmpeg transcoding runner
-│   │   ├── infra/          # Redis cache and Supabase repository
-│   │   ├── websocket/      # Native ws telemetry rooms
-│   │   ├── cleanup/        # Inactivity and cache LRU sweeper
-│   │   └── middleware/     # Rate limiters & error formatters
-│   ├── package.json
-│   └── tsconfig.json
-└── client/
-    ├── app/                # Next.js App Router entrypoint/providers
-    ├── src/
-    │   ├── App.tsx         # Routing and view states
-    │   ├── views/          # Home, Details, Player & Analytics views
-    │   ├── components/     # VideoPlayer & DashboardCharts
-    │   ├── hooks/          # useTorrents & useSocket hooks
-    │   ├── context/        # SocketContext provider
-    │   ├── services/       # Axios API client
-    │   └── styles/         # Tailwind CSS entry
-    ├── package.json
-    └── tailwind.config.js
+```bash
+git clone https://github.com/Dev-hari1433/Online-torrent-streamer.git
+cd Online-torrent-streamer
+docker build -t lumora .
+docker run --rm -p 10000:10000 -e PORT=10000 lumora
 ```
 
----
+Open <http://localhost:10000> and try an openly licensed film:
 
-## 🔧 Environment Configuration
-
-Create a `.env` file inside the `server/` directory:
-
-```env
-PORT=5000
-CLIENT_URL=http://localhost:5173
-WS_PATH=/ws
-WS_BROADCAST_INTERVAL_MS=500
-MAX_CACHE_SIZE_GB=20
-TORRENT_TTL_HOURS=12
-MAX_TORRENT_SIZE_MB=50
-CACHE_DIR=./cache
-FFMPEG_PATH=ffmpeg
-FFPROBE_PATH=ffprobe
-METADATA_TIMEOUT_MS=45000
-# 0 = let the OS choose an available native TCP/UDP port. Set a fixed,
-# router-forwarded value such as 6881 when required by your network.
-TORRENT_PORT=0
-DHT_PORT=0
-TORRENT_MAX_CONNECTIONS=80
-TORRENT_GLOBAL_MAX_CONNECTIONS=200
-TORRENT_PIPELINE_MIN_REQUESTS=32
-TORRENT_PIPELINE_MAX_REQUESTS=64
-TORRENT_PEX=true
-TORRENT_UPNP=true
-TORRENT_NATPMP=true
-TORRENT_UTP=false
-# Optional DHT router override; learned public routing candidates are cached
-# across restarts and ping-verified before reuse.
-# DHT_BOOTSTRAP_NODES=dht.libtorrent.org:25401,router.bittorrent.com:6881
-STREAMING_UPLOAD_LIMIT_KBPS=1536
-PLAYBACK_CRITICAL_WINDOW_MB=30
-PLAYBACK_HIGH_WINDOW_MB=30
-PLAYBACK_CRITICAL_REQUEST_MULTIPLIER=3
-# Optional comma-separated override. When omitted, Lumora injects its built-in
-# HTTP/HTTPS/UDP tier-1 fallback tracker set into every public torrent.
-# TORRENT_TRACKERS=udp://tracker.opentrackr.org:1337/announce,http://tracker.opentrackr.org:1337/announce
-
-# Optional production services. Video data is never stored in Redis.
-REDIS_URL=redis://localhost:6379
-REDIS_METADATA_TTL_SECONDS=604800
-REDIS_SESSION_TTL_SECONDS=120
-SUPABASE_URL=
-SUPABASE_SECRET_KEY=
+```
+magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel
 ```
 
-The Next.js client accepts `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_WS_URL`,
-`NEXT_PUBLIC_SUPABASE_URL`, and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`. Apply
-[`supabase/schema.sql`](supabase/schema.sql) in the Supabase SQL editor before
-enabling catalog/history persistence. Keep `SUPABASE_SECRET_KEY` on the server.
+<details>
+<summary><b>Run from source</b></summary>
 
----
+You need Node.js 22 and FFmpeg (`ffmpeg` and `ffprobe` on your `PATH`).
 
-## 🐳 Running with Docker
+```bash
+# Terminal 1: API on http://localhost:5000
+cd server
+npm ci --ignore-scripts
+npm run dev
+```
 
-The easiest way to run the entire stack in production-mode is via Docker Compose.
+```bash
+# Terminal 2: web client on http://localhost:5173
+cd client
+npm ci --ignore-scripts
+npm run dev
+```
 
-1. Navigate to the root directory.
-2. Run the orchestrator:
-   ```bash
-   docker compose -f docker/docker-compose.yml up --build
-   ```
-3. Open your browser and navigate to: **[http://localhost:5173](http://localhost:5173)**
+</details>
 
----
+<details>
+<summary><b>Docker Compose with Redis</b></summary>
 
-## 💻 Local Development
+Runs the client, API and a Redis metadata cache as separate containers.
 
-### 1. Prerequisite: FFmpeg
-Ensure `ffmpeg` and `ffprobe` are installed on your host system and registered in your environment PATH variables (or set their absolute paths in `server/.env`).
+```bash
+docker compose -f docker/docker-compose.yml up --build
+```
 
-### 2. Start the Backend Server
+Open <http://localhost:5173>.
+
+</details>
+
+## Deploy
+
+The recommended free setup is the **API on Render** and the **web client on Vercel**.
+
+### 1. API on Render
+
+1. In Render choose **New → Blueprint** and select this repository. It reads [`render.yaml`](render.yaml).
+2. When asked for `CLIENT_URL`, enter your Vercel address, e.g. `https://my-app.vercel.app`.
+3. Check that `https://<your-service>.onrender.com/health` answers.
+
+### 2. Web client on Vercel
+
+1. In Vercel choose **Add New → Project** and import this repository.
+2. Set **Root Directory** to `client`.
+3. Add the environment variable `NEXT_PUBLIC_API_URL` = `https://<your-service>.onrender.com`.
+4. Deploy. If the address differs from step 1, update `CLIENT_URL` on Render.
+
+`CLIENT_URL` accepts several addresses separated by commas, and `*` for preview deployments: `https://my-app.vercel.app,https://my-app-*.vercel.app`.
+
+> [!IMPORTANT]
+> **Know the free-plan limits.** Render's Hobby workspace includes 5 GB of outbound traffic a month, roughly two 1080p films. Free services sleep after 15 minutes without traffic, take about a minute to wake, and lose active torrents when they do. There is no login: anyone who knows the address can use your quota.
+
+The root [`Dockerfile`](Dockerfile) also runs both parts as **one** container on any Docker host. More in the [deployment guide](DEPLOYMENT_GUIDE.md).
+
+## How it works
+
+```mermaid
+flowchart LR
+    P[(BitTorrent<br>swarm)] -->|pieces near<br>the playhead| T[Torrent engine]
+    T --> C[(Moving<br>piece cache)]
+    C -->|MP4 / WebM<br>byte ranges| B[Browser player]
+    C --> F[FFmpeg<br>copies video] --> H[HLS segments] --> B
+    B -.->|position, buffer, seeks| T
+```
+
+| Source | Delivery |
+| :-- | :-- |
+| MP4 or WebM with browser codecs | Sent as is, using byte ranges |
+| MKV, AVI, TS, MOV, or AC3/DTS audio | Lossless HLS: video copied, audio converted only if needed |
+
+- **Scheduling.** Pieces just ahead of the playhead come first; spare bandwidth reads further ahead. A seek cancels old requests and moves the window at once.
+- **Flow control.** The server cuts FFmpeg's output into segments itself, so FFmpeg pauses whenever it is far enough ahead of the viewer.
+- **Smart start.** Playback begins immediately on a fast swarm and waits for a small cushion on a slow one.
+
+### Project structure
+
+```
+client/                 Next.js web client
+  src/components/       Player and UI
+  src/views/            Home, details, player, statistics
+server/                 Express API
+  src/torrent/          Swarm, piece scheduling, moving cache
+  src/streaming/        HLS segmenting and torrent reader
+  src/transcoding/      Media inspection
+  scripts/              End-to-end and network checks
+  tests/                Unit and integration tests
+docker/                 Compose file and separate images
+render.yaml             Render settings for the API
+supabase/schema.sql     Optional catalogue and history tables
+```
+
+## Configuration
+
+Set these in `server/.env` or your host's dashboard. [`.env.example`](server/.env.example) has a starting point and [`config.ts`](server/src/config.ts) lists every option.
+
+| Variable | Default | Purpose |
+| :-- | :-- | :-- |
+| `CLIENT_URL` | `http://localhost:5173` | Allowed web client addresses |
+| `TORRENT_CACHE_WINDOW_MB` | `0` | Disk used per torrent; `0` keeps the whole download |
+| `MAX_CACHE_SIZE_GB` | `20` | Total cache before old torrents are removed |
+| `TORRENT_TTL_HOURS` | `12` | Remove torrents unused for this long |
+| `PLAYBACK_PREFETCH_WINDOW_MB` | `250` | Low-priority read-ahead |
+| `HLS_MAX_JOBS` | `4` | Simultaneous repackaged streams |
+| `STREAMING_UPLOAD_LIMIT_KBPS` | `1536` | Upload limit while someone is watching |
+| `IDLE_UPLOAD_LIMIT_KBPS` | `-1` | Upload limit otherwise; `-1` is unlimited |
+| `TORRENT_PORT` | `0` | Fixed incoming port, if your router forwards one |
+| `LOG_LEVEL` | `debug` | `info` hides per-request traces and saves CPU |
+| `REDIS_URL` | – | Optional metadata cache |
+| `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | – | Optional history; apply [`schema.sql`](supabase/schema.sql) first |
+
+The client reads `NEXT_PUBLIC_API_URL` at build time. An empty value means "same address as the page".
+
+## API
+
+| Method | Path | |
+| :-- | :-- | :-- |
+| `POST` | `/api/torrents/magnet` | Add a magnet link: `{ "magnetUrl": "magnet:?..." }` |
+| `POST` | `/api/torrents/upload` | Add a `.torrent` file (form field `torrent`) |
+| `GET` | `/api/torrents` | List active torrents |
+| `GET` | `/api/torrents/:id` | State, files and swarm health |
+| `DELETE` | `/api/torrents/:id` | Remove a torrent and its data |
+| `GET` | `/api/torrents/:id/playback/:fileId` | Duration, codecs, tracks and how to play it |
+| `GET` | `/api/torrents/:id/stream/:fileId` | The file, with byte ranges |
+| `POST` | `/api/torrents/:id/hls/:fileId?time=&audio=&viewer=` | Start HLS at a point in the film |
+| `GET` | `/api/torrents/:id/hls/:jobId/index.m3u8` | HLS playlist |
+| `GET` | `/api/torrents/:id/subtitles/:fileId` | Subtitles as WebVTT |
+| `GET` | `/health` | Status and DHT connectivity |
+| `WS` | `/ws` | Live statistics |
+
+## Development
+
 ```bash
 cd server
-npm install --ignore-scripts
-npm run dev
+npm run build && npm test      # unit and integration tests; needs FFmpeg
 ```
 
-### 3. Start the Frontend Dev Server
-```bash
-cd client
-npm install --ignore-scripts
-npm run dev
-```
-Open **[http://localhost:5173](http://localhost:5173)** to run the application.
-
-For uninterrupted playback while editing, run the compiled backend with
-`npm run build` followed by `npm start`. Development hot reload restarts the
-swarm and active FFmpeg pipes. Only one backend may own port 5000; a second
-instance now exits before initializing torrent sockets or cache cleanup.
-
-### Streaming verification and network diagnostics
-
-From `server/`, with the backend running:
+The browser test plays, seeks, breaks and recovers real streams in Chromium, using a local seeder and generated video. It needs [Playwright](https://playwright.dev):
 
 ```bash
-npm run build
-npm test
-node scripts/playback-smoke.cjs
-node scripts/public-metadata-smoke.cjs
+(cd client && NEXT_OUTPUT=export NEXT_PUBLIC_API_URL= npm run build)
+cd server && node scripts/browser-e2e.cjs
 ```
 
-The playback test creates only a few MB of synthetic MP4/MKV media, serves it
-from a real native TCP seeder, and verifies upload/magnet metadata, HTTP byte
-ranges, FFmpeg timestamps, and identical decoded video frames. It removes its
-own sessions afterward; `--keep` retains them for manual browser testing.
-The public test resolves official Ubuntu metadata and verifies **zero ISO
-payload bytes**. It is a reachability check, not a bandwidth benchmark.
+Issues and pull requests are welcome. Please run the tests and `npm run lint` in `client/` first.
 
-`GET /health` reports the active process ID, listening TCP port and actual DHT
-routing-node count. A library `ready` event with zero nodes is **not** healthy
-DHT; Lumora retries bootstrap and saves up to 64 public contacts as restart
-hints. The Node backend needs outbound TCP and UDP access. TCP is the default
-peer transport; UDP trackers and DHT remain enabled. Set `TORRENT_UTP=true`
-only when needed and measure against TCP on the target network.
+## FAQ
 
-Tracker success means peer addresses were received, not that those peers are
-reachable or uploading. Connected, unchoked and useful-piece peer counts are
-separate metrics. An empty/unreachable swarm cannot be made fast by increasing
-the local internet bandwidth. Startup times depend on swarm health, container
-headers and supported codecs; sub-five-second playback is not guaranteed.
-Remux output uses HTTP 200 chunked fragmented MP4, not fictitious source-byte
-206 ranges; direct files use real 206 byte ranges. Video is always copied;
-unsupported browser video codecs cannot be made compatible without re-encoding.
+<details>
+<summary><b>It keeps buffering. Why?</b></summary>
 
----
+Usually the torrent has too few or too slow seeders: the player shows peers and speed while it waits. A film needs a steady download of at least its own bitrate, about 1 MB/s for a typical 1080p release.
 
-## 📡 API Endpoints
+</details>
 
-| Method | Endpoint | Description |
-| :--- | :--- | :--- |
-| **POST** | `/api/torrents/magnet` | Add stream from magnet URL |
-| **POST** | `/api/torrents/upload` | Add stream from uploaded `.torrent` file |
-| **GET** | `/api/torrents` | List all active torrent sessions |
-| **GET** | `/api/torrents/:id` | Get details and stats of a torrent |
-| **DELETE**| `/api/torrents/:id` | Cancel stream and purge disk cache |
-| **GET** | `/api/torrents/:id/files` | Get files list for a torrent |
-| **GET** | `/api/torrents/:id/stream/:fileId` | Video/Audio stream endpoint (Range support) |
-| **GET** | `/api/torrents/:id/subtitles` | List subtitle tracks in the torrent |
-| **GET** | `/api/torrents/:id/subtitles/:fileId` | Serve subtitles converted to WebVTT |
+<details>
+<summary><b>An H.265 / HEVC film does not play</b></summary>
 
-Direct MP4/WebM responses support `206 Partial Content`. A live FFmpeg remux is
-a non-seekable fragmented-MP4 pipe, so it correctly uses chunked HTTP `200`
-instead of claiming byte-range support it cannot honor.
+Lumora never re-encodes video, so your browser must support it. Safari does, Edge and Chrome depend on your hardware. An H.264 (x264) release plays everywhere.
 
----
+</details>
 
-## 🧪 Verification & Testing
+<details>
+<summary><b>It stays on "searching for peers"</b></summary>
 
-To test streaming and transcoding functionality:
-1. Load the Home page at `http://localhost:5173`.
-2. Paste the following open-source magnet link to test:
-   * **Sintel (1080p MP4 - Direct Play compatible)**:
-     `magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Ftracker.openbittorrent.com%3A80&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce`
-   * **Big Buck Bunny (1080p MKV - Transcoding required)**:
-     `magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Big+Buck+Bunny&tr=udp%3A%2F%2Fexplodie.org%3A6969%2Fannounce`
-3. Click "Stream". Once metadata is resolved, click "Stream" next to the media file to play in the player dashboard.
+The torrent may have no active seeders, or your host blocks torrent traffic. `/health` shows `dhtReady`, and `/api/torrents/diagnostics/network` checks DNS and trackers. Try the Sintel link above to tell the two apart.
+
+</details>
+
+<details>
+<summary><b>My torrent disappeared</b></summary>
+
+Torrents live in the server's memory and on its disk. A restart, a deploy or a sleeping free instance clears them; just add the link again.
+
+</details>
+
+## Legal
+
+Lumora is a general-purpose tool and hosts no content. Stream and share only what you have the right to, and follow the laws and the hosting provider's rules that apply to you.

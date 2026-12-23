@@ -7,7 +7,7 @@ import { useToast } from '../components/UI/Toast';
 import { Magnet, Upload, Trash2, Users, Download, UploadCloud, Film, Search, Wifi, AlertTriangle, RefreshCw, Clock } from 'lucide-react';
 
 interface HomeProps {
-  onNavigate: (view: 'details' | 'player' | 'analytics', params?: { torrentId?: string; fileId?: string; fileName?: string }) => void;
+  onNavigate: (view: 'details' | 'player' | 'analytics', params?: { torrentId?: string; fileId?: string; fileName?: string; autoPlay?: boolean }) => void;
 }
 
 export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
@@ -34,8 +34,8 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
       toast('Validating magnet...', 'info');
       setDiscovery({stage:'Validating magnet...', show:true});
       // Local quick check for infohash format before server
-      if(!trimmed.toLowerCase().startsWith('magnet:?xt=urn:btih:')){
-        throw { response:{data:{error:'Invalid magnet: must start with magnet:?xt=urn:btih:', code:'INVALID_MAGNET'}}};
+      if(!/^magnet:\?.*xt=urn:btih:/i.test(trimmed)){
+        throw { response:{data:{error:'Invalid magnet: it must contain xt=urn:btih:', code:'INVALID_MAGNET'}}};
       }
       setDiscovery({stage:'Searching for torrent metadata...', show:true});
       toast('Searching peer network...', 'info');
@@ -43,7 +43,7 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
       toast(`Added torrent: ${res.name}`, 'success');
       setDiscovery({stage:'Torrent ready', show:false});
       setMagnetUrl('');
-      onNavigate('details', { torrentId: res.torrentId });
+      onNavigate('details', { torrentId: res.torrentId, autoPlay: true });
     } catch (err: any) {
       const data = err.response?.data;
       const code = data?.code || '';
@@ -87,7 +87,7 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
       toast(`Retry succeeded: ${res.name}`, 'success');
       setDiscovery({stage:'Torrent ready', show:false});
       setMagnetUrl('');
-      onNavigate('details', { torrentId: res.torrentId });
+      onNavigate('details', { torrentId: res.torrentId, autoPlay: true });
     } catch(err:any){
       const data = err.response?.data;
       toast(data?.error || 'Retry failed', 'error');
@@ -103,7 +103,7 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
   },[discovery]);
 
   const handleFileUpload = async (file: File) => {
-    if (!file.name.endsWith('.torrent')) {
+    if (!file.name.toLowerCase().endsWith('.torrent')) {
       toast('Please upload a valid .torrent file', 'error');
       return;
     }
@@ -112,7 +112,7 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
       toast('Uploading torrent file...', 'info');
       const res = await uploadTorrent(file);
       toast(`Uploaded torrent: ${res.name}`, 'success');
-      onNavigate('details', { torrentId: res.torrentId });
+      onNavigate('details', { torrentId: res.torrentId, autoPlay: true });
     } catch (err: any) {
       const errMsg = err.response?.data?.error || err.message || 'Failed to upload torrent';
       toast(errMsg, 'error');

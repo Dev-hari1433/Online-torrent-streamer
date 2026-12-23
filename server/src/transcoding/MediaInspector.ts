@@ -1,4 +1,4 @@
-import ffmpeg from 'fluent-ffmpeg';
+import { execFile } from 'child_process';
 import { config } from '../config';
 import path from 'path';
 import fs from 'fs';
@@ -202,12 +202,11 @@ export class MediaInspector {
         return;
       }
 
-      const cmd = ffmpeg(filePath);
-      if (config.FFPROBE_PATH) cmd.setFfprobePath(config.FFPROBE_PATH);
-      // Timeout ffprobe quickly to not block startup — 8s max
-      const timeout = setTimeout(()=>{ try{(cmd as any).kill && (cmd as any).kill();}catch{} }, 8000);
-      cmd.ffprobe(async (err, data) => {
-        clearTimeout(timeout);
+      execFile(config.FFPROBE_PATH, [
+        '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath,
+      ], { timeout: isHttpInput ? 45_000 : 10_000, maxBuffer: 8 * 1024 * 1024 }, async (err, stdout) => {
+        let data: unknown;
+        try { data = JSON.parse(stdout); } catch {}
         if (err || !data) {
           resolve(fallback);
           return;

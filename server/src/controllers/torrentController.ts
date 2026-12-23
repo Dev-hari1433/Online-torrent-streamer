@@ -5,9 +5,24 @@ import { TorrentManager } from '../torrent/TorrentManager';
 import { Transcoder } from '../transcoding/Transcoder';
 import { MediaInspector } from '../transcoding/MediaInspector';
 import { config } from '../config';
+import { HlsManager } from '../streaming/HlsJob';
+import { createTorrentReadStream } from '../streaming/TorrentReadStream';
 import { magnetSchema, subtitlesParamsSchema } from '../validators/torrentValidator';
 import { SupabaseRepository } from '../infra/SupabaseRepository';
 import { AuthenticatedRequest } from '../middleware/supabaseAuth';
+
+/** Moves WebVTT cues earlier for a stream that starts `offset` seconds in. */
+function shiftCues(vtt: string, offset: number): string {
+  const parse = (stamp: string) => stamp.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+  const format = (seconds: number) => new Date(Math.round(seconds * 1000)).toISOString().slice(11, 23);
+  return vtt.split(/\n{2,}/).flatMap((block) => {
+    const timing = /((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})\s*-->\s*((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})/.exec(block);
+    if (!timing) return [block];
+    const end = parse(timing[2]) - offset;
+    if (end <= 0) return [];
+    return [block.replace(timing[0], `${format(Math.max(0, parse(timing[1]) - offset))} --> ${format(end)}`)];
+  }).join('\n\n');
+}
 
 export class TorrentController {
   private static lastStreamEndBySession: Map<string, number> = new Map();
@@ -218,20 +233,20 @@ export class TorrentController {
       const ext = path.extname(file.name).toLowerCase();
       const readStream = file.createReadStream();
 
-      if (ext === '.srt') {
+      const offset = Math.max(0, Number(req.query.offset) || 0);
+      if (ext === '.srt' || (ext === '.vtt' && offset > 0)) {
         // Collect chunks and convert SRT to VTT
-        let content = '';
-        readStream.on('data', (chunk: any) => {
-          content += chunk.toString();
-        });
+        const chunks: Buffer[] = [];
+        readStream.on('data', (chunk: any) => { chunks.push(Buffer.from(chunk)); });
 
         readStream.on('end', () => {
           // Normalize line endings
-          let vtt = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+          let vtt = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
           // Replace timestamp commas with dots
           vtt = vtt.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
           
-          const vttOutput = `WEBVTT\n\n${vtt}`;
+          if (offset > 0) vtt = shiftCues(vtt, offset);
+          const vttOutput = ext === '.vtt' ? vtt : `WEBVTT\n\n${vtt}`;
 
           res.writeHead(200, {
             'Content-Type': 'text/vtt; charset=utf-8',
@@ -514,13 +529,14 @@ export class TorrentController {
     try {
       const out: any = {
         node: process.version,
+        // Presence only: proxy URLs can contain credentials.
         proxy: {
-          HTTP_PROXY: process.env.HTTP_PROXY || null,
-          HTTPS_PROXY: process.env.HTTPS_PROXY || null,
-          http_proxy: process.env.http_proxy || null,
-          https_proxy: process.env.https_proxy || null,
-          NO_PROXY: process.env.NO_PROXY || null,
-          no_proxy: process.env.no_proxy || null,
+          HTTP_PROXY: !!process.env.HTTP_PROXY,
+          HTTPS_PROXY: !!process.env.HTTPS_PROXY,
+          http_proxy: !!process.env.http_proxy,
+          https_proxy: !!process.env.https_proxy,
+          NO_PROXY: !!process.env.NO_PROXY,
+          no_proxy: !!process.env.no_proxy,
         },
       };
       // 1) global fetch (undici) to a tracker announce, like bittorrent-tracker does
@@ -684,6 +700,90 @@ export class TorrentController {
   }
 
   /**
+   * POST /api/torrents/:id/hls/:fileId?time=&audio=&audioDelayMs=&viewer=
+   * Starts (or restarts after a seek) lossless HLS delivery for one viewer.
+   */
+  public static startHls(req: Request, res: Response, next: NextFunction): void {
+    try {
+      const id = String(req.params.id);
+      const fileId = String(req.params.fileId);
+      const session = TorrentManager.getInstance().getSession(id);
+      const file = session?.getWebTorrentFile(fileId);
+      if (!session || !file) {
+        res.status(404).json({ error: 'Torrent session not found', code: 'SESSION_NOT_FOUND' });
+        return;
+      }
+      const number = (value: unknown) => Number.isFinite(Number(value)) ? Number(value) : 0;
+      const viewer = String(req.query.viewer || '');
+      if (!/^[a-zA-Z0-9_-]{1,80}$/.test(viewer)) {
+        res.status(400).json({ error: 'Valid viewer id required' });
+        return;
+      }
+      const time = Math.max(0, number(req.query.time));
+      session.markStreamingActivity(true);
+      // Aim the swarm at the target before FFmpeg asks for its first byte.
+      session.selectFileForStreamingByTime(fileId, time, time > 0 ? 'seek' : 'startup');
+      const localPath = path.join(config.CACHE_DIR, id, file.path);
+      const source = `http://127.0.0.1:${config.PORT}/api/torrents/${id}/stream/${fileId}?raw=true`;
+      const job = HlsManager.create({
+        torrentId: id,
+        fileId,
+        viewer,
+        time,
+        input: session.isFullyAvailable() && fs.existsSync(localPath) ? localPath : source,
+        audioTrack: Math.min(63, Math.max(0, Math.floor(number(req.query.audio)))),
+        audioDelayMs: number(req.query.audioDelayMs),
+        inspect: () => session.ensureMediaInfo(fileId),
+      });
+      res.status(201).json(job.status());
+    } catch (err) { next(err); }
+  }
+
+  /** GET /api/torrents/:id/hls/:jobId/status — long-polls until playable. */
+  public static async getHlsStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const job = HlsManager.get(String(req.params.id), String(req.params.jobId));
+      if (!job) {
+        res.status(404).json({ error: 'Stream has ended', code: 'STREAM_NOT_FOUND' });
+        return;
+      }
+      await job.waitFor(() => job.playable, 15_000);
+      res.set('Cache-Control', 'no-store').json(job.status());
+    } catch (err) { next(err); }
+  }
+
+  /** GET /api/torrents/:id/hls/:jobId/{index.m3u8,init.mp4,N.m4s} */
+  public static async getHlsFile(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const job = HlsManager.get(String(req.params.id), String(req.params.jobId));
+      if (!job) {
+        res.status(404).json({ error: 'Stream has ended', code: 'STREAM_NOT_FOUND' });
+        return;
+      }
+      TorrentManager.getInstance().getSession(String(req.params.id))?.markStreamingActivity(true);
+      const name = String(req.params.name);
+      if (name === 'index.m3u8') {
+        // The remuxer died: a 404 tells the player to reopen at its position.
+        if (job.state === 'failed') {
+          res.status(404).json({ error: job.error, code: 'STREAM_FAILED' });
+          return;
+        }
+        res.set({ 'Cache-Control': 'no-store', 'Content-Type': 'application/vnd.apple.mpegurl' }).send(await job.nextPlaylist());
+        return;
+      }
+      const target = job.resolveFile(name);
+      if (!target) {
+        res.status(404).json({ error: 'Segment not available', code: 'SEGMENT_NOT_FOUND' });
+        return;
+      }
+      res.set({ 'Cache-Control': 'private, max-age=600', 'Content-Type': 'video/mp4' });
+      res.sendFile(path.basename(target), { root: path.dirname(target), dotfiles: 'allow', cacheControl: false }, (err) => {
+        if (err && !res.headersSent) next(err);
+      });
+    } catch (err) { next(err); }
+  }
+
+  /**
    * GET /api/torrents/:torrentId/stream/:fileId
    * Implements streaming engine with range requests, fully-available optimization,
    * and synchronized lossless remuxing. Video is always direct or `-c:v copy`;
@@ -770,7 +870,9 @@ export class TorrentController {
       try {
         if (!isRaw && (forceRemux || forceTranscode)) {
           decision = 'remux';
-        } else if (!isRaw) {
+        } else if (!isRaw && req.query.direct !== 'true') {
+          // Without an explicit mode the answer may change once the probe is in.
+          // The player pins `direct`, or its next range would be an FFmpeg pipe.
           if (probe) {
             decision = probe.decision === 'direct' ? 'direct' : 'remux';
           } else if (isDirectExt) {
@@ -973,13 +1075,8 @@ export class TorrentController {
           // multi-GB torrent creates a long-lived whole-file selection which can
           // starve later seek ranges. Return a bounded valid sub-range; the browser
           // will request the next chunk as playback advances.
-          if (openEnded) {
-            // FFprobe runs only after first-frame on the direct path. Give that
-            // diagnostic reader the configured maximum while keeping browser
-            // playback requests on the smaller bitrate-adaptive window.
-            const maxChunkBytes = isProbe
-              ? Math.max(1024 * 1024, Math.floor(config.STREAM_CHUNK_SIZE_MB * 1024 * 1024))
-              : session.getOpenEndedRangeSize(fileId, start);
+          if (openEnded && !isRaw) {
+            const maxChunkBytes = session.getOpenEndedRangeSize(fileId, start);
             const requestedEnd = end;
             end = Math.min(end, start + maxChunkBytes - 1);
             console.log(`[RANGE_CHUNK_CAP] requested=bytes=${start}-${requestedEnd} served=bytes=${start}-${end} maxChunk=${maxChunkBytes}`);
@@ -1023,7 +1120,9 @@ export class TorrentController {
             console.log(`[SEEK_TRACE] torrent=${torrentId} file=${fileId} mode=direct startByte=${start} endByte=${end} chunkSize=${chunkSize} startTime=${startTime} role=seek traceId=${traceId || 'none'}`);
           }
 
-          if (!useFs) {
+          // FFmpeg/FFprobe hop between header, index and target. Those reads must
+          // not move the viewer's window; trackSequentialRead steers it instead.
+          if (!useFs && !isRaw) {
             const pieceLen = (session as any).torrent?.pieceLength || 0;
             const fileOffset = (file as any).offset ?? 0;
             const startPiece = pieceLen ? Math.floor((fileOffset+start)/pieceLen) : -1;
@@ -1032,7 +1131,7 @@ export class TorrentController {
             if (containerMetadataRange) console.log(`[CONTAINER_METADATA_RANGE] format=${ext} bytes=${start}-${end} source=browser-range priority=90`);
             session.selectFileForStreaming(fileId, start, selectionRole);
           }
-          TorrentController.lastStreamEndBySession.set(`${torrentId}:${fileId}`, end);
+          if (!isRaw) TorrentController.lastStreamEndBySession.set(`${torrentId}:${fileId}`, end);
           console.log(`[RANGE_RESPONSE] 206 bytes ${start}-${end}/${fileLength}`);
 
           res.writeHead(206, {
@@ -1041,7 +1140,13 @@ export class TorrentController {
             'Content-Length': chunkSize,
           });
           if (isHead) { res.end(); return; }
-          const stream = useFs ? fs.createReadStream(absolutePath, { start, end }) : (file as any).createReadStream({ start, end });
+          const tracker = isRaw && !isProbe && !useFs ? session.trackSequentialRead(fileId, start) : null;
+          if (tracker) res.once('close', tracker.close);
+          const stream: any = useFs
+            ? fs.createReadStream(absolutePath, { start, end })
+            : isRaw
+              ? createTorrentReadStream(file, start, end, tracker?.advance)
+              : (file as any).createReadStream({ start, end });
           let clientClosed = false;
           let first = true;
           stream.on('data', (chunk:any)=>{ if(first){ if (!isRaw) { session.recordHttpFirstByte(); if (traceId) { session.recordPlaybackEvent(traceId, fileId, 'T7_FIRST_REQUIRED_PIECE_RECEIVED'); session.recordPlaybackEvent(traceId, fileId, 'T9_FIRST_HTTP_BYTE'); } } console.log(`[HTTP_FIRST_BYTE] mode=direct position=${start} elapsedMs=${Date.now() - requestStartedAt} chunk=${chunk.length}`); first=false; }});
