@@ -1,0 +1,53 @@
+# Render Blueprint: New > Blueprint > pick this repository.
+services:
+  - type: web
+    name: lumora
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      # Values below fit 512 MB RAM / 0.1 CPU. See README > Deploy on Render.
+      - key: PORT
+        value: "10000"
+      - key: LOG_LEVEL
+        value: info
+      - key: WS_BROADCAST_INTERVAL_MS
+        value: "2000"
+      # Keep a moving window of the film on disk instead of the whole file.
+      - key: TORRENT_CACHE_WINDOW_MB
+        value: "768"
+      # Receiving and hashing pieces competes with FFmpeg for 0.1 CPU. Small
+      # windows let the download settle at the speed of playback. On a plan with
+      # a full CPU, delete these three to buffer further ahead.
+      - key: PLAYBACK_CRITICAL_WINDOW_MB
+        value: "16"
+      - key: PLAYBACK_HIGH_WINDOW_MB
+        value: "16"
+      - key: PLAYBACK_PREFETCH_WINDOW_MB
+        value: "24"
+      - key: MAX_CACHE_SIZE_GB
+        value: "2"
+      - key: TORRENT_TTL_HOURS
+        value: "2"
+      - key: TORRENT_MEMORY_PIECES
+        value: "2"
+      - key: TORRENT_MAX_CONNECTIONS
+        value: "40"
+      - key: TORRENT_GLOBAL_MAX_CONNECTIONS
+        value: "60"
+      - key: HLS_MAX_JOBS
+        value: "2"
+      - key: HLS_MAX_BUFFER_MB
+        value: "256"
+      # Outbound traffic is metered; every byte seeded counts against it.
+      - key: STREAMING_UPLOAD_LIMIT_KBPS
+        value: "48"
+      - key: IDLE_UPLOAD_LIMIT_KBPS
+        value: "8"
+      # There is no router to configure in a container.
+      - key: TORRENT_UPNP
+        value: "false"
+      - key: TORRENT_NATPMP
+        value: "false"

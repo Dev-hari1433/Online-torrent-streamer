@@ -39,7 +39,7 @@ A premium, high-performance OTT streaming platform built on BitTorrent + FFmpeg.
 * **UI Framework**: Next.js App Router, React & TypeScript
 * **Styles**: TailwindCSS (Netflix-inspired custom theme)
 * **API Client**: Axios & TanStack React Query
-* **Media Player**: Video.js
+* **Media Player**: Native `<video>` with hls.js
 * **Charts**: Recharts
 
 ---
@@ -137,6 +137,38 @@ enabling catalog/history persistence. Keep `SUPABASE_SECRET_KEY` on the server.
 
 ---
 
+## ☁️ Deploy on Render
+
+`render.yaml` + the root `Dockerfile` run everything as **one** web service: the
+API server also hosts the web client. In Render choose **New → Blueprint** and
+pick this repository. The settings are sized for the free plan (512 MB, 0.1 CPU).
+
+What to expect there:
+
+* **Bandwidth is the real limit.** Every byte you watch leaves Render once. The
+  Hobby workspace includes 5 GB a month (then $0.15/GB; without a payment method
+  free services are suspended until the next month) — roughly two 1080p films.
+* Free services sleep after 15 minutes without traffic and take about a minute
+  to wake. Active torrents are lost on sleep, restart and deploy.
+* Render's policy forbids copyright infringement and lets them suspend abusive
+  services. Stream only what you have the right to.
+
+## 🎞️ How playback works
+
+| Source | Delivery |
+| :--- | :--- |
+| MP4 / WebM with browser codecs | Native byte ranges, no processing |
+| MKV, AVI, TS, MOV, or AC3/DTS audio | Lossless HLS: video copied, audio to AAC only when needed |
+
+FFmpeg's output is cut into segments by the server itself, so FFmpeg pauses
+whenever it is `HLS_LEAD_SECONDS` ahead of the viewer. The browser buffers up to
+three minutes. If a stream dies, the player reopens it at the same position.
+With `TORRENT_CACHE_WINDOW_MB` set, pieces behind the playhead are deleted, so a
+film can be far larger than the disk.
+
+Video is never re-encoded. H.265/HEVC therefore needs a browser that can decode
+it (Safari, Edge, or Chrome with hardware support).
+
 ## 🐳 Running with Docker
 
 The easiest way to run the entire stack in production-mode is via Docker Compose.
@@ -184,6 +216,10 @@ npm run build
 npm test
 node scripts/playback-smoke.cjs
 node scripts/public-metadata-smoke.cjs
+
+# Full journey in Chromium (needs playwright and a same-origin client build):
+(cd ../client && NEXT_OUTPUT=export NEXT_PUBLIC_API_URL= npm run build)
+node scripts/browser-e2e.cjs          # or: mkv | mp4 | ac3mp4
 ```
 
 The playback test creates only a few MB of synthetic MP4/MKV media, serves it
@@ -205,8 +241,8 @@ reachable or uploading. Connected, unchoked and useful-piece peer counts are
 separate metrics. An empty/unreachable swarm cannot be made fast by increasing
 the local internet bandwidth. Startup times depend on swarm health, container
 headers and supported codecs; sub-five-second playback is not guaranteed.
-Remux output uses HTTP 200 chunked fragmented MP4, not fictitious source-byte
-206 ranges; direct files use real 206 byte ranges. Video is always copied;
+The legacy `?remux=true` pipe uses HTTP 200 chunked fragmented MP4, not
+fictitious source-byte 206 ranges; direct files use real 206 byte ranges. Video is always copied;
 unsupported browser video codecs cannot be made compatible without re-encoding.
 
 ---
@@ -222,6 +258,8 @@ unsupported browser video codecs cannot be made compatible without re-encoding.
 | **DELETE**| `/api/torrents/:id` | Cancel stream and purge disk cache |
 | **GET** | `/api/torrents/:id/files` | Get files list for a torrent |
 | **GET** | `/api/torrents/:id/stream/:fileId` | Video/Audio stream endpoint (Range support) |
+| **POST** | `/api/torrents/:id/hls/:fileId?time=&audio=&viewer=` | Start lossless HLS at a film time |
+| **GET** | `/api/torrents/:id/hls/:jobId/index.m3u8` | HLS playlist, `init.mp4` and segments |
 | **GET** | `/api/torrents/:id/subtitles` | List subtitle tracks in the torrent |
 | **GET** | `/api/torrents/:id/subtitles/:fileId` | Serve subtitles converted to WebVTT |
 

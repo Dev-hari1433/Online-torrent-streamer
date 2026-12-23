@@ -1,0 +1,8 @@
+{
+  "name": "webrtc-polyfill",
+  "version": "1.2.2",
+  "description": "Inert stand-in: the server uses TCP/UDP peers only (wrtc: false), so the native WebRTC binary is never needed.",
+  "type": "module",
+  "main": "index.js",
+  "exports": { ".": "./index.js", "./polyfill.js": "./index.js" }
+}

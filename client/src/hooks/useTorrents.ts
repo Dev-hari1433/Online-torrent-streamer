@@ -57,11 +57,9 @@ export const useTorrentDetails = (id: string) => {
     queryKey: ['torrent', id],
     queryFn: () => apiService.getTorrentDetails(id),
     enabled: !!id,
-    refetchInterval: () => {
-      // Poll every 3s as fallback when WS stale; WS still primary
-      return 3000;
-    },
-    staleTime: 2000,
+    // Tight while metadata resolves (playback starts on it), relaxed afterwards.
+    refetchInterval: (query) => (query.state.data?.isReady ? 3000 : 700),
+    staleTime: 500,
     refetchOnWindowFocus: false,
   });
 };
@@ -91,6 +89,8 @@ export const usePlaybackInfo = (id: string, fileId: string, traceId?: string, us
     staleTime: 10000,
     refetchInterval: (q) => {
       const data = q.state.data as any;
+      // The probe decides how the title must be played; learn it right away.
+      if (!data?.probe) return 1000;
       // Poll faster until duration known and fully available
       if (!data?.duration) return 4000;
       if (data?.availability !== 'fully_available') return 5000;

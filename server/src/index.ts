@@ -1,5 +1,7 @@
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
+import path from 'path';
 import cors from 'cors';
 import helmet from 'helmet';
 import torrentRoutes from './routes/torrentRoutes';
@@ -11,6 +13,15 @@ import { config } from './config';
 import { RedisStore } from './infra/RedisStore';
 import { SupabaseRepository } from './infra/SupabaseRepository';
 import { optionalSupabaseAuth } from './middleware/supabaseAuth';
+
+if (config.LOG_LEVEL === 'info') {
+  // Per-peer and per-request traces cost real CPU on fractional-core hosts.
+  const noisy = /^\[(PEER|WIRE|GLOBAL_PEER|SCHEDULER|TRACKER_STATUS|TORRENT_SELECTION|PIECE_|STREAM_REQUEST|RANGE_|DECISION|STARTUP|SEEK_|HTTP_FIRST|PERF_TRACE|HEAD_|DOWNLOAD_ACTIVE|BACKGROUND_)/;
+  const log = console.log.bind(console);
+  console.log = (...args: unknown[]) => {
+    if (typeof args[0] !== 'string' || !noisy.test(args[0])) log(...args);
+  };
+}
 
 const app = express();
 app.set('trust proxy', 1); // Trust Render's reverse proxy for rate limiting
@@ -37,6 +48,14 @@ app.use(optionalSupabaseAuth);
 
 // Serve API Routes
 app.use('/api/torrents', torrentRoutes);
+
+// Single-service deployment: the built web client shares this origin, so there
+// is no CORS, no second instance and no API address to configure.
+const staticDir = config.STATIC_DIR ? path.resolve(config.STATIC_DIR) : null;
+if (staticDir && fs.existsSync(path.join(staticDir, 'index.html'))) {
+  app.use('/_next/static', express.static(path.join(staticDir, '_next/static'), { immutable: true, maxAge: '1y' }));
+  app.use(express.static(staticDir, { maxAge: 0 }));
+}
 
 // Root Landing Route
 app.get('/', (_req, res) => {

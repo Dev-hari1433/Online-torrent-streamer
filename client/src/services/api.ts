@@ -2,7 +2,8 @@ import axios from 'axios';
 import { TorrentSession, TorrentFile, SubtitleTrack } from '../types';
 import { getSupabaseBrowserClient } from '../lib/supabase/client';
 
-const SERVER_BASE_URL = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000').replace(/\/$/, '');
+// An empty value means "same origin" (the server also hosts this page).
+const SERVER_BASE_URL = (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:5000').replace(/\/$/, '');
 const API_BASE_URL = `${SERVER_BASE_URL}/api`;
 
 const httpClient = axios.create({
@@ -20,7 +21,31 @@ httpClient.interceptors.request.use(async (request) => {
   return request;
 });
 
+export interface HlsStatus {
+  jobId: string;
+  state: 'starting' | 'ready' | 'ended' | 'failed';
+  error: string | null;
+  startTime: number;
+  producedSeconds: number;
+  playlist: string;
+}
+
 export const apiService = {
+  absoluteUrl(path: string): string {
+    return `${SERVER_BASE_URL}${path}`;
+  },
+
+  async startHls(id: string, fileId: string, params: { time: number; viewer: string; audio: number; audioDelayMs: number }): Promise<HlsStatus> {
+    const response = await httpClient.post(`/torrents/${id}/hls/${fileId}`, {}, { params });
+    return response.data;
+  },
+
+  /** Long-polls: resolves when the stream is playable, or after ~15 s. */
+  async getHlsStatus(id: string, jobId: string): Promise<HlsStatus> {
+    const response = await httpClient.get(`/torrents/${id}/hls/${jobId}/status`);
+    return response.data;
+  },
+
   /**
    * Submit a magnet URL to start downloading/streaming.
    */
@@ -136,8 +161,8 @@ export const apiService = {
   /**
    * Gets the subtitle stream URL.
    */
-  getSubtitleStreamUrl(id: string, fileId: string): string {
-    return `${API_BASE_URL}/torrents/${id}/subtitles/${fileId}`;
+  getSubtitleStreamUrl(id: string, fileId: string, offsetSeconds = 0): string {
+    return `${API_BASE_URL}/torrents/${id}/subtitles/${fileId}${offsetSeconds > 0 ? `?offset=${offsetSeconds}` : ''}`;
   },
 
   /**
@@ -148,7 +173,8 @@ export const apiService = {
     const params: string[] = [];
     if (typeof mode === 'boolean') {
       if (mode) params.push('transcode=true');
-    } else if (mode === 'remux') params.push('remux=true');
+    } else if (mode === 'direct') params.push('direct=true');
+    else if (mode === 'remux') params.push('remux=true');
     else if (mode === 'transcode') params.push('transcode=true');
     if (startTime > 0) params.push(`startTime=${startTime}`);
     if (targetHeight && targetHeight>0) params.push(`height=${targetHeight}`);

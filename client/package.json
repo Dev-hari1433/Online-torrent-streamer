@@ -15,6 +15,7 @@
     "@tanstack/react-query": "^5.37.1",
     "axios": "1.20.0",
     "clsx": "^2.1.1",
+    "hls.js": "^1.7.5",
     "lucide-react": "1.41.0",
     "next": "16.3.4",
     "react": "19.2.8",
@@ -24,9 +25,9 @@
     "video.js": "8.24.0"
   },
   "devDependencies": {
+    "@types/node": "22.18.10",
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.7",
-    "@types/node": "22.18.10",
     "@types/video.js": "^7.3.58",
     "autoprefixer": "^10.4.19",
     "eslint": "9.39.5",

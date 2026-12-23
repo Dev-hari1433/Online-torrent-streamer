@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import fs from 'fs';
 import path from 'path';
 import { z } from 'zod';
 
@@ -10,7 +11,9 @@ let defaultFfprobePath = 'ffprobe';
 
 try {
   const ffmpegStatic = require('ffmpeg-static');
-  if (ffmpegStatic) {
+  // The package reports a path even when its install script never downloaded
+  // the binary (`npm ci --ignore-scripts`), so check before trusting it.
+  if (ffmpegStatic && fs.existsSync(ffmpegStatic)) {
     defaultFfmpegPath = ffmpegStatic;
   }
 } catch (e) {
@@ -19,7 +22,7 @@ try {
 
 try {
   const ffprobeStatic = require('ffprobe-static');
-  if (ffprobeStatic && ffprobeStatic.path) {
+  if (ffprobeStatic?.path && fs.existsSync(ffprobeStatic.path)) {
     defaultFfprobePath = ffprobeStatic.path;
   }
 } catch (e) {
@@ -56,8 +59,8 @@ const configSchema = z.object({
   TORRENT_UTP: z.enum(['0', '1', 'false', 'true']).default('false').transform((value) => value === '1' || value === 'true'),
   // WebTorrent applies maxConns to each torrent. A separate manager-level
   // budget prevents multiple active torrents from exceeding the host limit.
-  TORRENT_MAX_CONNECTIONS: z.coerce.number().int().min(55).max(80).default(80),
-  TORRENT_GLOBAL_MAX_CONNECTIONS: z.coerce.number().int().min(80).default(200),
+  TORRENT_MAX_CONNECTIONS: z.coerce.number().int().min(10).max(200).default(80),
+  TORRENT_GLOBAL_MAX_CONNECTIONS: z.coerce.number().int().min(10).default(200),
   TORRENT_PIPELINE_MIN_REQUESTS: z.coerce.number().int().min(2).max(64).default(32),
   TORRENT_PIPELINE_MAX_REQUESTS: z.coerce.number().int().min(32).max(128).default(64),
   TORRENT_PEX: z.enum(['0', '1', 'false', 'true']).default('true').transform((value) => value === '1' || value === 'true'),
@@ -75,6 +78,28 @@ const configSchema = z.object({
   METADATA_DISCOVERY_STAGES: z.string().optional(), // json or csv for stages
   STREAM_CHUNK_SIZE_MB: z.coerce.number().positive().default(8),
   STREAMING_UPLOAD_LIMIT_KBPS: z.coerce.number().nonnegative().default(1536),
+  // Upload cap while nobody is watching. -1 keeps the historical "unlimited"
+  // seeding; metered hosts should set a small value (upload is billed egress).
+  IDLE_UPLOAD_LIMIT_KBPS: z.coerce.number().min(-1).default(-1),
+  // Disk budget for ONE torrent. 0 stores the complete download. Any other
+  // value keeps a moving window of pieces around the playhead, which is how a
+  // 20 GB film plays on a host with a few GB of ephemeral disk.
+  TORRENT_CACHE_WINDOW_MB: z.coerce.number().int().min(0).default(0),
+  // Verified pieces kept in RAM. WebTorrent's default of 20 can reach 320 MB
+  // with 16 MB pieces, enough on its own to OOM a 512 MB instance.
+  TORRENT_MEMORY_PIECES: z.coerce.number().int().min(1).max(64).default(4),
+  // Idle-priority read-ahead behind the critical window, always active.
+  PLAYBACK_PREFETCH_WINDOW_MB: z.coerce.number().nonnegative().default(250),
+  // HLS remux: how far FFmpeg may run ahead of the viewer, how much finished
+  // media is retained for instant rewinds, and the process limits.
+  HLS_LEAD_SECONDS: z.coerce.number().min(10).default(90),
+  HLS_BACK_SECONDS: z.coerce.number().min(0).default(120),
+  HLS_MAX_BUFFER_MB: z.coerce.number().min(16).default(256),
+  HLS_MAX_JOBS: z.coerce.number().int().min(1).default(4),
+  HLS_IDLE_SECONDS: z.coerce.number().min(15).default(120),
+  // Built web client served from this process (single-service deployments).
+  STATIC_DIR: z.string().optional(),
+  LOG_LEVEL: z.enum(['debug', 'info']).default('debug'),
   PLAYBACK_CRITICAL_WINDOW_MB: z.coerce.number().positive().default(30),
   // Equal to the critical window by default, which keeps every normal piece
   // request inside the 30 MB window immediately ahead of the playhead.

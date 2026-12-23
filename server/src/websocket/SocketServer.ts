@@ -186,6 +186,8 @@ export class SocketServer {
 
   private async broadcast(): Promise<void> {
     if (this.broadcasting) return;
+    // Building stats walks every piece and peer; skip it when nobody listens.
+    if (this.dashboardClients.size === 0 && !config.REDIS_URL) return;
     this.broadcasting = true;
     try {
       const sessions = TorrentManager.getInstance().getAllSessions();

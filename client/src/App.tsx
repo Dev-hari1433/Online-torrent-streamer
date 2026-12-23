@@ -17,6 +17,7 @@ interface ViewParams {
   duration?: number;
   traceId?: string;
   playbackActionAt?: number;
+  autoPlay?: boolean;
 }
 
 const App: React.FC = () => {
@@ -41,6 +42,7 @@ const App: React.FC = () => {
         return (
           <Details
             torrentId={viewParams.torrentId || ''}
+            autoPlay={!!viewParams.autoPlay}
             onBack={() => handleNavigate('home')}
             onNavigate={(v, p) => handleNavigate(v, p)}
           />
