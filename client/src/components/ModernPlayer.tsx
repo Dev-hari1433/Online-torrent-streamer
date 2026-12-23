@@ -595,7 +595,7 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
     >
       <video
         ref={videoRef}
-        className="w-full h-full aspect-video bg-black"
+        className="lumora-video w-full h-full aspect-video bg-black"
         crossOrigin="anonymous"
         playsInline
         preload="auto"
@@ -788,6 +788,9 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
       )}
 
       <style>{`
+        /* Keep the controls on screen on laptops; fill it in fullscreen. */
+        .lumora-video { max-height: 78vh; }
+        :fullscreen .lumora-video { max-height: none; height: 100%; }
         input[type="range"]::-webkit-slider-thumb { -webkit-appearance:none; width:14px; height:14px; border-radius:50%; background:#e50914; border:2px solid #fff; box-shadow:0 1px 6px rgba(0,0,0,0.5); cursor:pointer; }
         input[type="range"]::-moz-range-thumb { width:14px; height:14px; border-radius:50%; background:#e50914; border:2px solid #fff; cursor:pointer; }
       `}</style>
