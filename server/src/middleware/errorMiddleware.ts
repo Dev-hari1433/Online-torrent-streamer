@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { ZodError } from 'zod';
+import { config } from '../config';
 
 export interface AppError extends Error {
   status?: number;
@@ -29,6 +30,14 @@ export const errorMiddleware = (
         field: e.path.join('.'),
         message: e.message,
       })),
+    });
+    return;
+  }
+
+  if ((err as any).code === 'LIMIT_FILE_SIZE') {
+    res.status(413).json({
+      error: `This .torrent file is too large for the server (limit ${config.MAX_TORRENT_SIZE_MB} MB). Try a torrent with fewer or smaller files.`,
+      code: 'TORRENT_TOO_LARGE',
     });
     return;
   }

@@ -8,6 +8,7 @@ import { MediaInspector } from '../transcoding/MediaInspector';
 import { parseMagnet } from './MagnetHelper';
 import { getFallbackTrackers, mergeTrackers } from './TrackerConfig';
 import { installPeerAddressGuard } from './PeerAddressGuard';
+import { tuneTorrentEngine } from './EngineTuning';
 import { PieceRange, WindowedPieceStore } from './WindowedPieceStore';
 
 // Supported extension categories — used only for file listing badge; true playability via MediaInspector probe
@@ -490,6 +491,7 @@ export class TorrentSession {
         this.torrent = this.client.add(this.input as any, addOpts as any);
         const torrentAny: any = this.torrent;
         installPeerAddressGuard(torrentAny, this.client);
+        tuneTorrentEngine(torrentAny, this.client);
         this.configureTorrentWirePipeline(torrentAny);
         // 'peer' means an accepted candidate. 'wire' means the handshake
         // completed; conflating these hid hundreds of failed connections as
