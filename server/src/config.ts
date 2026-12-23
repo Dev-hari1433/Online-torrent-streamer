@@ -61,7 +61,9 @@ const configSchema = z.object({
   // budget prevents multiple active torrents from exceeding the host limit.
   TORRENT_MAX_CONNECTIONS: z.coerce.number().int().min(10).max(200).default(80),
   TORRENT_GLOBAL_MAX_CONNECTIONS: z.coerce.number().int().min(10).default(200),
-  TORRENT_PIPELINE_MIN_REQUESTS: z.coerce.number().int().min(2).max(64).default(32),
+  // Blocks queued per peer before its speed is known. Keep it low: 32 blocks on
+  // a 100 KB/s peer is a 5 s queue that every newly wanted piece waits behind.
+  TORRENT_PIPELINE_MIN_REQUESTS: z.coerce.number().int().min(2).max(64).default(4),
   TORRENT_PIPELINE_MAX_REQUESTS: z.coerce.number().int().min(32).max(128).default(64),
   TORRENT_PEX: z.enum(['0', '1', 'false', 'true']).default('true').transform((value) => value === '1' || value === 'true'),
   TORRENT_UPNP: z.enum(['0', '1', 'false', 'true']).default('true').transform((value) => value === '1' || value === 'true'),

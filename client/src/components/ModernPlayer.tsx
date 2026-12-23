@@ -40,13 +40,13 @@ function bufferedAhead(video: HTMLVideoElement | null): number {
  * Decides when a stream may start without stalling moments later: at once when
  * it fills much faster than it plays, otherwise after a small cushion.
  */
-async function untilSafeToPlay(video: HTMLVideoElement, cancelled: () => boolean, produced: () => Promise<HlsStatus>): Promise<void> {
+async function untilSafeToPlay(video: HTMLVideoElement, cancelled: () => boolean, produced?: () => Promise<HlsStatus>): Promise<void> {
   // The server's own progress is the signal: the browser only learns about new
   // segments once per playlist refresh, which makes a fast stream look slow.
   const startedAt = performance.now();
   let first: { at: number; seconds: number } | null = null;
   while (!cancelled()) {
-    const status = await produced().catch(() => null);
+    const status = await produced?.().catch(() => null);
     const now = performance.now();
     const ahead = bufferedAhead(video);
     if (status) {
@@ -55,6 +55,8 @@ async function untilSafeToPlay(video: HTMLVideoElement, cancelled: () => boolean
       const rate = (status.producedSeconds - first.seconds) / Math.max(elapsed, 0.1);
       if (ahead > 0.3 && (status.state === 'ended' || (elapsed >= 0.4 && rate >= 2))) return;
     }
+    // For plain files the browser measures the rate itself (HAVE_ENOUGH_DATA).
+    if (!produced && ahead >= 1 && video.readyState === 4) return;
     if (ahead >= 5 || now - startedAt > 12_000) return;
     await sleep(100);
   }
@@ -197,7 +199,13 @@ export const ModernPlayer: React.FC<ModernPlayerProps> = ({
     if (engine === 'direct') {
       setMediaOffset(0);
       video.src = apiService.getStreamUrl(torrentId, fileId, 'direct', 0, undefined, activeTraceId, actionAt);
-      begin(time);
+      if (time > 0) video.addEventListener('loadedmetadata', () => { if (!stale()) video.currentTime = time; }, { once: true });
+      if (!resume) return;
+      cushioningRef.current = true;
+      await untilSafeToPlay(video, stale);
+      if (stale()) return;
+      cushioningRef.current = false;
+      play();
       return;
     }
 

@@ -37,6 +37,9 @@ services:
         value: "2"
       - key: TORRENT_MEMORY_PIECES
         value: "2"
+      # The encrypted handshake is the largest CPU cost while a film starts.
+      - key: TORRENT_PROTOCOL_ENCRYPTION
+        value: "false"
       - key: TORRENT_MAX_CONNECTIONS
         value: "40"
       - key: TORRENT_GLOBAL_MAX_CONNECTIONS
