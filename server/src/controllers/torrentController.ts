@@ -529,13 +529,14 @@ export class TorrentController {
     try {
       const out: any = {
         node: process.version,
+        // Presence only: proxy URLs can contain credentials.
         proxy: {
-          HTTP_PROXY: process.env.HTTP_PROXY || null,
-          HTTPS_PROXY: process.env.HTTPS_PROXY || null,
-          http_proxy: process.env.http_proxy || null,
-          https_proxy: process.env.https_proxy || null,
-          NO_PROXY: process.env.NO_PROXY || null,
-          no_proxy: process.env.no_proxy || null,
+          HTTP_PROXY: !!process.env.HTTP_PROXY,
+          HTTPS_PROXY: !!process.env.HTTPS_PROXY,
+          http_proxy: !!process.env.http_proxy,
+          https_proxy: !!process.env.https_proxy,
+          NO_PROXY: !!process.env.NO_PROXY,
+          no_proxy: !!process.env.no_proxy,
         },
       };
       // 1) global fetch (undici) to a tracker announce, like bittorrent-tracker does

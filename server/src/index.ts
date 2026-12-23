@@ -27,6 +27,13 @@ const app = express();
 app.set('trust proxy', 1); // Trust Render's reverse proxy for rate limiting
 const server = http.createServer(app);
 
+// CLIENT_URL takes a comma-separated list; `*` stands for one host label part,
+// e.g. https://lumora-*-team.vercel.app for preview deployments.
+const allowedOrigins = config.CLIENT_URL.split(',').map((origin) => origin.trim().replace(/\/$/, '')).filter(Boolean)
+  .map((origin) => origin.includes('*')
+    ? new RegExp(`^${origin.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[a-z0-9-]+')}$`, 'i')
+    : origin);
+
 // Apply Security Middlewares
 app.use(
   helmet({
@@ -37,7 +44,8 @@ app.use(
 
 app.use(
   cors({
-    origin: config.CLIENT_URL,
+    origin: allowedOrigins,
+    maxAge: 86400, // one preflight a day instead of one per request
     credentials: true,
   })
 );

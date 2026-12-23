@@ -1,16 +1,20 @@
-# Render Blueprint: New > Blueprint > pick this repository.
+# Render Blueprint for the backend: New > Blueprint > pick this repository.
+# The web client is deployed separately (Vercel, root directory `client`).
 services:
   - type: web
-    name: lumora
+    name: lumora-api
     runtime: docker
     plan: free
-    dockerfilePath: ./Dockerfile
-    dockerContext: .
+    dockerfilePath: ./docker/Dockerfile.server
+    dockerContext: ./server
     healthCheckPath: /health
     envVars:
-      # Values below fit 512 MB RAM / 0.1 CPU. See README > Deploy on Render.
+      # Values below fit 512 MB RAM / 0.1 CPU. See README > Deploy.
       - key: PORT
         value: "10000"
+      # Address(es) of the web client, comma-separated.
+      - key: CLIENT_URL
+        sync: false
       - key: LOG_LEVEL
         value: info
       - key: WS_BROADCAST_INTERVAL_MS
