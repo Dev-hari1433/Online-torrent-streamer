@@ -786,6 +786,8 @@ export class TorrentSession {
   private buildFilesList(): void {
     if (!this.torrent) return;
 
+    // Progress walks every piece, so ask once rather than once per file.
+    const availability = this.getAvailability();
     this.filesList = this.torrent.files.map((file: any, idx: number) => {
       const ext = path.extname(file.name).toLowerCase();
       const isPlayable = PLAYABLE_EXTENSIONS.includes(ext);
@@ -799,7 +801,7 @@ export class TorrentSession {
         path: file.path,
         mimeType: mime,
         isPlayable: isPlayable,
-        availability: this.getAvailability(),
+        availability,
         isMetadataReady: false,
         playbackMode: ['.mp4', '.webm', '.mp3', '.aac', '.wav', '.flac'].includes(ext)
           ? 'direct'
@@ -808,6 +810,11 @@ export class TorrentSession {
 
       return fileState;
     });
+    // Image dumps and archives can hold tens of thousands of files. The list is
+    // sent with every status update, so keep only what can be played.
+    if (this.filesList.length > 500) {
+      this.filesList = this.filesList.filter((file) => /^(video|audio|text)\//.test(file.mimeType));
+    }
     // After filesList built, log detection time
     const primary = this.filesList.filter(f=>f.mimeType.startsWith('video/')).sort((a,b)=>b.size-a.size)[0];
     if(primary) {
@@ -832,9 +839,6 @@ export class TorrentSession {
     try {
       const lastPiece = (torrentAny.pieces?.length || 1) - 1;
       if (lastPiece >= 0) torrentAny.deselect(0, lastPiece);
-      for (const file of torrentAny.files || []) {
-        try { file.deselect(); } catch {}
-      }
       this.backgroundSuspended = true;
       console.log(`[FILE_SELECTION] deselectedAll=true primaryVideo=${this.primaryVideoFileId ?? 'none'} nonVideoSelected=false`);
     } catch (error: any) {

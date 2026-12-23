@@ -248,7 +248,7 @@ export const Home: React.FC<HomeProps> = ({ onNavigate }) => {
           </div>
           <div className="text-center">
             <p className="text-sm font-semibold text-slate-200">Drag & Drop .torrent file</p>
-            <p className="text-xs text-slate-400 mt-1">or click to browse local files (max 50MB)</p>
+            <p className="text-xs text-slate-400 mt-1">or click to browse local files</p>
           </div>
         </div>
       </section>

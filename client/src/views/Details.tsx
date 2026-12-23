@@ -190,7 +190,7 @@ export const Details: React.FC<DetailsProps> = ({ torrentId, autoPlay, onBack, o
           </div>
         ) : liveDetails.files.length === 0 ? (
           <div className="glass p-8 rounded-2xl border border-slate-800/80 text-center">
-            <p className="text-slate-400 text-sm">No files discovered inside this torrent</p>
+            <p className="text-slate-400 text-sm">This torrent contains no video or audio that can be played</p>
           </div>
         ) : (
           <div className="flex flex-col gap-3">
