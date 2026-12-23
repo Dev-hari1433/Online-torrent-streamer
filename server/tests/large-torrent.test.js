@@ -61,3 +61,43 @@ it('accepts torrents with hundreds of thousands of pieces in a small heap', { ti
     fs.rmSync(cache, { recursive: true, force: true });
   }
 });
+
+it('turns away a magnet link whose torrent is over the limit', { timeout: 30_000 }, async () => {
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'lumora-large-'));
+  const { default: WebTorrent } = await import('webtorrent');
+  const quiet = { dht: false, tracker: false, lsd: false, utp: false, natUpnp: false, natPmp: false };
+  const seeder = new WebTorrent(quiet);
+  const seed = await new Promise((resolve) => {
+    seeder.seed(crypto.randomBytes(4 * 1024 * 1024), { name: 'film.mp4', pieceLength: 16384, announce: [] }, resolve);
+  });
+  const magnetPort = port + 1;
+  const server = spawn('node', ['dist/index.js'], {
+    cwd: path.join(__dirname, '..'),
+    stdio: 'ignore',
+    // 0.002 MB allows about 100 pieces; the torrent has 256.
+    env: { ...process.env, PORT: magnetPort, CACHE_DIR: cache, DISABLE_DHT: '1', TORRENT_TRACKERS: 'http://127.0.0.1:1/announce', MAX_TORRENT_SIZE_MB: '0.002' },
+  });
+  const url = `http://127.0.0.1:${magnetPort}`;
+  try {
+    for (let i = 0; i < 100; i++) { try { await fetch(`${url}/health`); break; } catch { await delay(100); } }
+    const { torrentId } = await (await fetch(`${url}/api/torrents/magnet`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ magnetUrl: `${seed.magnetURI}&x.pe=127.0.0.1:${seeder.torrentPort}` }),
+    })).json();
+    let discovery;
+    for (let i = 0; i < 100; i++) {
+      discovery = await (await fetch(`${url}/api/torrents/${torrentId}/discovery`)).json();
+      if (discovery.stage === 'TORRENT_TOO_LARGE') break;
+      await delay(100);
+    }
+    assert.equal(discovery.stage, 'TORRENT_TOO_LARGE');
+    assert.match(discovery.lastError, /too large/);
+    assert.equal((await (await fetch(`${url}/api/torrents/${torrentId}`)).json()).isReady, false);
+    assert.equal((await fetch(`${url}/health`)).status, 200);
+  } finally {
+    server.kill('SIGKILL');
+    await new Promise((resolve) => seeder.destroy(resolve));
+    fs.rmSync(cache, { recursive: true, force: true });
+  }
+});

@@ -595,6 +595,19 @@ export class TorrentSession {
             this.metadataTimeout = null;
           }
           stageTimers.forEach(clearInterval);
+          // Uploads are checked by file size. A magnet link reveals its size only
+          // here: 20 bytes of hash per piece make up nearly all of a .torrent.
+          const metadataBytes = (torrentAny.pieces?.length || 0) * 20;
+          if (metadataBytes > config.MAX_TORRENT_SIZE_MB * 1024 * 1024) {
+            const tooLarge: any = new Error('This torrent is too large for this server. Try one that contains only the film.');
+            tooLarge.code = 'TORRENT_TOO_LARGE';
+            tooLarge.status = 413;
+            this.discoveryState.stage = 'TORRENT_TOO_LARGE';
+            this.discoveryState.lastError = tooLarge.message;
+            this.cleanupTorrent();
+            reject(tooLarge);
+            return;
+          }
           if (this.discoveryTimer) { clearInterval(this.discoveryTimer); this.discoveryTimer = null; }
           this.isReady = true;
           // Buffers do not always expose infoHash synchronously from client.add().

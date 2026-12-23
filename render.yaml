@@ -33,9 +33,10 @@ services:
         value: "24"
       - key: MAX_CACHE_SIZE_GB
         value: "2"
-      # Parsing a larger .torrent file would not fit in memory.
+      # 2 MB is about 100,000 pieces; a film normally has a few thousand. Bigger
+      # ones block 0.1 CPU for many seconds and slow down everybody.
       - key: MAX_TORRENT_SIZE_MB
-        value: "9"
+        value: "2"
       - key: TORRENT_TTL_HOURS
         value: "2"
       - key: TORRENT_MEMORY_PIECES
